@@ -3,7 +3,7 @@ import osent_cmd
 import asyncio
 import sqlite3
 # AUTO_IMPORTS
-import os, re, json, csv, html, shlex, subprocess, threading, ipaddress, socket
+import os, re, json, csv, html, shlex, subprocess, threading, ipaddress, socket, traceback
 import requests, httpx, phonenumbers
 from datetime import datetime, timezone
 from html.parser import HTMLParser
@@ -1197,7 +1197,7 @@ async def handle_message(msg: dict):
             out = await asyncio.to_thread(bot_extras.run_tool, kind, chat_id, text.strip())
         await send_msg(chat_id, out, reply_markup={"inline_keyboard": [[{"text": "⬅️ أدوات الشبكة", "callback_data": "btn_net"}]]})
     elif text.split(" ")[0] in ("/ip", "/mac", "/domain", "/net"):
-        import html, bot_lookups
+        import bot_lookups
         cmd, _, arg = text.partition(" ")
         fn = {"/ip": bot_lookups.ip_info, "/mac": bot_lookups.mac_info, "/domain": bot_lookups.domain_info, "/net": bot_lookups.net_all}[cmd]
         out = await asyncio.to_thread(fn, arg.strip())
@@ -2261,6 +2261,7 @@ async def bot_loop():
                                 await handle_message(item["message"])
                         except Exception as exc:
                             print("خطأ في معالجة التحديث:", exc)
+                            traceback.print_exc()
             except Exception as e:
                 print("خطأ مؤقت في الاتصال:", e)
                 await asyncio.sleep(3)
