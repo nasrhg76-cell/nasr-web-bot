@@ -1,0 +1,7 @@
+.env
+*.db
+*.sqlite*
+*.bak*
+*.out
+__pycache__/
+theagent/
