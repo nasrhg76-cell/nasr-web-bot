@@ -397,6 +397,17 @@ def init_db():
             )
         """)
         conn.execute("""
+            CREATE TABLE IF NOT EXISTS phone_accounts (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                phone TEXT NOT NULL,
+                platform TEXT NOT NULL,
+                account TEXT NOT NULL,
+                note TEXT DEFAULT '',
+                created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+                UNIQUE(phone, platform, account)
+            )
+        """)
+        conn.execute("""
             CREATE TABLE IF NOT EXISTS phone_names (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 phone TEXT NOT NULL,
@@ -1020,6 +1031,8 @@ async def send_msg(chat_id: int, text: str, reply_markup=None):
 
 
 PENDING_NET = {}
+PENDING_MENU_INPUT = {}
+MENU_CARDS = {}
 
 WELCOME_TXT = """🛡️━━━━━━━━━━━━━━━━🛡️
       نصر الرويشان | NASR CYBER
@@ -1066,15 +1079,22 @@ async def handle_message(msg: dict):
         if await asyncio.to_thread(handle_dns_whois_tg_command, text, msg["chat"]["id"], _tok):
             return
     if text in ("/start", "/menu"):
-        welcome_txt = (
-            "🧭 <b>القائمة الرئيسية للبوت</b>\n"
-            "اختر من الأزرار أدناه أو أرسل الأمر مباشرة:\n"
-            "• <code>/phone +9677XXXXXXX</code> — بحث بالأرقام\n"
-            "• <code>/name الاسم الكامل</code> — بحث بالاسم\n"
-            "• <code>/search كلمة_أو_رقم</code> — بحث شامل\n"
-            "• <code>/grab https://github.com</code> — سحب صفحة"
-        )
         await send_msg(chat_id, WELCOME_TXT, reply_markup=build_main_menu_keyboard())
+        return
+    if text == "/cancel" and chat_id in PENDING_MENU_INPUT:
+        PENDING_MENU_INPUT.pop(chat_id, None)
+        await send_msg(chat_id, "تم إلغاء الإدخال.", reply_markup=build_main_menu_keyboard())
+        return
+
+    pending_menu = PENDING_MENU_INPUT.get(chat_id)
+    if pending_menu and not text.startswith("/"):
+        PENDING_MENU_INPUT.pop(chat_id, None)
+        if pending_menu["mode"] == "phone":
+            await send_menu_phone_card(chat_id, text, pending_menu["region"])
+        elif pending_menu["mode"] == "name":
+            await send_menu_name_matches(chat_id, text)
+        elif pending_menu["mode"] == "accounts":
+            await send_menu_accounts(chat_id, text, pending_menu.get("region", ""))
         return
 
     command = text.split(maxsplit=1)[0].split("@", 1)[0] if text else ""
@@ -2080,21 +2100,445 @@ def build_chat_grab_dir(chat_id: int | str, base_dir: str = "./theagent") -> str
 
 
 def build_main_menu_keyboard() -> dict:
-    """القائمة الرئيسية."""
+    """القائمة الرئيسية مع قسم الأرقام والأسماء."""
     return {
         "inline_keyboard": [
             [
-                {"text": "🌐 أدوات الشبكة", "callback_data": "btn_net"},
-                {"text": "🐶 ReconDog", "callback_data": "btn_dog"},
+                {"text": "📞 الأرقام والأسماء", "callback_data": "menu_people"},
             ],
-            [
-                {"text": "📥 سحب صفحة", "callback_data": "btn_grab"},
-                {"text": "🔄 تحديث", "callback_data": "btn_refresh"},
-            ],
-            [{"text": "🛡️ أدوات الحماية", "callback_data": "net_menu_sec"}, {"text": "📞 أدوات الأرقام", "callback_data": "net_menu_num"}],
+            [{"text": "🌐 أدوات الشبكة", "callback_data": "btn_net"}, {"text": "🐶 ReconDog", "callback_data": "btn_dog"}],
+            [{"text": "📥 سحب صفحة", "callback_data": "btn_grab"}, {"text": "🔄 تحديث", "callback_data": "btn_refresh"}],
+            [{"text": "🛡️ أدوات الحماية", "callback_data": "net_menu_sec"}],
             [{"text": "👑 نصر الرويشان", "callback_data": "btn_nasr"}],
         ]
     }
+
+
+def _phone_region_options() -> list[tuple[str, int, str]]:
+    options = []
+    for region in sorted(phonenumbers.SUPPORTED_REGIONS):
+        country_code = phonenumbers.country_code_for_region(region)
+        if not country_code:
+            continue
+        sample = (
+            phonenumbers.example_number_for_type(region, phonenumbers.PhoneNumberType.MOBILE)
+            or phonenumbers.example_number_for_type(region, phonenumbers.PhoneNumberType.FIXED_LINE)
+        )
+        country_name = geocoder.country_name_for_number(sample, "ar") if sample else ""
+        country_name = country_name or region
+        options.append((region, country_code, country_name))
+    return options
+
+
+def _phone_regions_keyboard(page: int = 0) -> dict:
+    options = _phone_region_options()
+    page_size = 10
+    start = page * page_size
+    rows = []
+    for index in range(start, min(start + page_size, len(options)), 2):
+        row = []
+        for region, calling_code, country_name in options[index:index + 2]:
+            label = f"{country_name} (+{calling_code})"
+            row.append({
+                "text": label[:60],
+                "callback_data": f"menu_region:{region}:{page}",
+            })
+        rows.append(row)
+    navigation = []
+    if page > 0:
+        navigation.append({"text": "⬅️ السابق", "callback_data": f"menu_regions:{page - 1}"})
+    if start + page_size < len(options):
+        navigation.append({"text": "التالي ➡️", "callback_data": f"menu_regions:{page + 1}"})
+    if navigation:
+        rows.append(navigation)
+    rows.append([{"text": "⬅️ رجوع للأرقام والأسماء", "callback_data": "menu_people"}])
+    return {"inline_keyboard": rows}
+
+
+def _menu_back_keyboard(section: str = "menu_people") -> dict:
+    return {"inline_keyboard": [[{"text": "⬅️ رجوع", "callback_data": section}]]}
+
+
+def _log_source_error(source: str, exc: Exception) -> None:
+    print(f"تعذر الحصول على نتيجة من المصدر {source} ({type(exc).__name__}).")
+    traceback.print_tb(exc.__traceback__)
+
+
+def _source_matches(query: str, *values) -> bool:
+    query = (query or "").strip().casefold()
+    if not query:
+        return False
+    digits = _norm_digits(query)
+    for value in values:
+        text = str(value or "")
+        if query in text.casefold():
+            return True
+        value_digits = _norm_digits(text)
+        if len(digits) >= 5 and value_digits and digits in value_digits:
+            return True
+    return False
+
+
+def _source_phone_names(query: str) -> list[dict]:
+    try:
+        with sqlite3.connect(DB_PATH) as conn:
+            rows = conn.execute("SELECT phone, alias_name, source_label FROM phone_names").fetchall()
+        return [
+            {"phone": phone, "name": name, "label": source_label or ""}
+            for phone, name, source_label in rows
+            if _source_matches(query, phone, name, source_label)
+        ]
+    except Exception as exc:
+        _log_source_error("phone_names", exc)
+        return []
+
+
+def _source_phone_accounts(query: str) -> list[dict]:
+    try:
+        with sqlite3.connect(DB_PATH) as conn:
+            rows = conn.execute(
+                "SELECT phone, platform, account, note FROM phone_accounts"
+            ).fetchall()
+        return [
+            {"phone": phone, "platform": platform, "account": account, "note": note or ""}
+            for phone, platform, account, note in rows
+            if _source_matches(query, phone, platform, account, note)
+        ]
+    except Exception as exc:
+        _log_source_error("phone_accounts", exc)
+        return []
+
+
+def _source_records(query: str) -> list[dict]:
+    try:
+        with sqlite3.connect(DB_PATH) as conn:
+            rows = conn.execute(
+                "SELECT phone, full_name, notes, updated_at FROM records"
+            ).fetchall()
+        return [
+            {"phone": phone, "name": name, "note": note or "", "updated_at": updated_at or ""}
+            for phone, name, note, updated_at in rows
+            if _source_matches(query, phone, name, note)
+        ]
+    except Exception as exc:
+        _log_source_error("records", exc)
+        return []
+
+
+def _source_phone_lookups(query: str) -> list[dict]:
+    try:
+        with sqlite3.connect(DB_PATH) as conn:
+            rows = conn.execute(
+                "SELECT e164, raw_input, country_name, carrier_name, line_type, timezones, is_valid, created_at "
+                "FROM phone_lookups"
+            ).fetchall()
+        return [
+            {
+                "phone": e164 or raw_input,
+                "country": country,
+                "carrier": carrier,
+                "line_type": line_type,
+                "timezones": timezones,
+                "valid": valid,
+                "created_at": created_at,
+            }
+            for e164, raw_input, country, carrier, line_type, timezones, valid, created_at in rows
+            if _source_matches(query, e164, raw_input, country, carrier)
+        ]
+    except Exception as exc:
+        _log_source_error("phone_lookups", exc)
+        return []
+
+
+def _source_web_pages(query: str) -> list[dict]:
+    try:
+        with sqlite3.connect(DB_PATH) as conn:
+            rows = conn.execute(
+                "SELECT id, url, title, content, created_at FROM web_pages ORDER BY id DESC"
+            ).fetchall()
+        matches = []
+        query_folded = query.casefold()
+        for page_id, url, title, content, created_at in rows:
+            if not _source_matches(query, url, title, content):
+                continue
+            content = content or ""
+            position = content.casefold().find(query_folded)
+            position = max(position, 0)
+            start = max(position - 100, 0)
+            end = min(position + max(len(query), 1) + 140, len(content))
+            snippet = ("…" if start else "") + content[start:end] + ("…" if end < len(content) else "")
+            matches.append({
+                "id": page_id,
+                "url": url,
+                "title": title or url,
+                "snippet": snippet,
+                "created_at": created_at,
+            })
+        return matches
+    except Exception as exc:
+        _log_source_error("web_pages", exc)
+        return []
+
+
+def _gather_local_sources(query: str) -> dict:
+    return {
+        "names": _source_phone_names(query),
+        "accounts": _source_phone_accounts(query),
+        "records": _source_records(query),
+        "lookups": _source_phone_lookups(query),
+        "web_pages": _source_web_pages(query),
+    }
+
+
+def _source_numverify(e164: str, region: str) -> dict:
+    access_key = os.getenv("NUMVERIFY_KEY", "").strip()
+    if not access_key:
+        return {}
+    try:
+        response = requests.get(
+            "https://apilayer.net/api/validate",
+            params={
+                "access_key": access_key,
+                "number": e164.lstrip("+"),
+                "country_code": region,
+                "format": 1,
+            },
+            timeout=8,
+        )
+        response.raise_for_status()
+        data = response.json()
+        if not data.get("success", True):
+            raise ValueError("Numverify reported an unsuccessful response.")
+        return {
+            "source": "Numverify",
+            "valid": data.get("valid"),
+            "country": data.get("country_name"),
+            "region": data.get("location"),
+            "carrier": data.get("carrier"),
+            "line_type": data.get("line_type"),
+        }
+    except Exception as exc:
+        _log_source_error("Numverify", exc)
+        return {}
+
+
+async def send_menu_phone_card(chat_id: int, raw_number: str, region: str) -> None:
+    try:
+        parsed = phonenumbers.parse(raw_number.strip(), region)
+        if not phonenumbers.is_valid_number(parsed):
+            await send_msg(
+                chat_id,
+                "الرقم غير صالح وفق بيانات phonenumbers. تحقق من الدولة ورقم الهاتف.",
+                reply_markup=_menu_back_keyboard(),
+            )
+            return
+        e164 = phonenumbers.format_number(parsed, phonenumbers.PhoneNumberFormat.E164)
+        info = analyze_phone_full(e164, save_lookup=True)
+    except Exception:
+        await send_msg(
+            chat_id,
+            "تعذر تحليل الرقم. أرسل رقمًا صالحًا يتبع الدولة التي اخترتها.",
+            reply_markup=_menu_back_keyboard(),
+        )
+        return
+
+    message = _format_menu_phone_card(e164, info, region)
+    await send_msg(chat_id, message[:3900], reply_markup=_menu_back_keyboard())
+
+
+def _format_menu_phone_card(e164: str, info: dict, region: str) -> str:
+    data = _gather_local_sources(e164)
+    lines = [
+        f"📞 <b>بطاقة الرقم:</b> <code>{html.escape(e164)}</code>",
+        f"• الدولة: {html.escape(str(info.get('country') or 'غير محدد'))} — المصدر: phonenumbers",
+        "• المنطقة: غير متاحة من بيانات الرقم — المصدر: phonenumbers",
+        f"• المشغل: {html.escape(str(info.get('operator') or 'غير محدد'))} — المصدر: phonenumbers",
+        f"• النوع: {html.escape(str(info.get('line_type') or 'غير محدد'))} — المصدر: phonenumbers",
+        f"• الصلاحية: {'صالح' if info.get('valid') else 'غير صالح/غير مؤكد'} — المصدر: phonenumbers",
+    ]
+
+    optional = _source_numverify(e164, region)
+    for key, label in (("country", "الدولة"), ("region", "المنطقة"), ("carrier", "المشغل"), ("line_type", "نوع الخط"), ("valid", "الصلاحية")):
+        if optional.get(key) not in (None, ""):
+            value = "صالح" if key == "valid" and optional[key] else "غير صالح" if key == "valid" else str(optional[key])
+            lines.append(f"• {label}: {html.escape(value)} — المصدر: Numverify (اختياري)")
+
+    lines.append("\n<b>الأسماء:</b>")
+    if data["names"]:
+        lines.extend(
+            f"• {html.escape(item['name'] or '—')} — المصدر: phone_names"
+            + (f" ({html.escape(item['label'])})" if item.get("label") else "")
+            for item in data["names"][:15]
+        )
+    else:
+        lines.append("• لا توجد أسماء محفوظة — المصدر: phone_names")
+
+    lines.append("\n<b>الحسابات:</b>")
+    if data["accounts"]:
+        lines.extend(
+            f"• {html.escape(item['platform'])}: {html.escape(item['account'])}"
+            + (f" — {html.escape(item['note'])}" if item.get("note") else "")
+            + " — المصدر: phone_accounts"
+            for item in data["accounts"][:15]
+        )
+    else:
+        lines.append("• لا توجد حسابات محفوظة — المصدر: phone_accounts")
+
+    notes = [item["note"] for item in data["records"] if item.get("note")]
+    lines.append("\n<b>الملاحظات:</b>")
+    lines.extend(f"• {html.escape(note)} — المصدر: records.notes" for note in notes[:10])
+    if not notes:
+        lines.append("• لا توجد ملاحظات محفوظة — المصدر: records.notes")
+
+    lines.append("\n<b>بيانات الفحص السابقة:</b>")
+    if data["lookups"]:
+        lines.extend(
+            f"• {html.escape(str(item['country'] or item['carrier'] or 'بيانات أساسية محفوظة'))} "
+            f"({html.escape(item['phone'] or e164)}) — المصدر: phone_lookups"
+            for item in data["lookups"][:10]
+        )
+    else:
+        lines.append("• لا توجد فحوصات سابقة — المصدر: phone_lookups")
+
+    lines.append("\n<b>الصفحات المسحوبة التي تطابق الرقم:</b>")
+    if data["web_pages"]:
+        lines.extend(
+            f"• <a href='{html.escape(item['url'], quote=True)}'>{html.escape(item['title'])}</a>"
+            f" — المصدر: web_pages"
+            for item in data["web_pages"][:10]
+        )
+    else:
+        lines.append("• لا توجد صفحات مطابقة — المصدر: web_pages")
+    lines.append(f"\n<b>آخر تحديث:</b> {html.escape(now_utc())} — المصدر: وقت إنشاء البطاقة")
+    return "\n".join(lines)
+
+
+async def send_menu_name_matches(chat_id: int, query: str) -> None:
+    data = _gather_local_sources(query)
+    entries = []
+    for item in data["names"]:
+        entries.append((item.get("name") or item.get("phone") or "اسم محفوظ", item, "phone_names"))
+    for item in data["accounts"]:
+        entries.append((item.get("account") or item.get("platform") or "حساب محفوظ", item, "phone_accounts"))
+    for item in data["web_pages"]:
+        entries.append((item.get("title") or item.get("url") or "صفحة محفوظة", item, "web_pages"))
+    if not entries:
+        await send_msg(chat_id, "لا توجد مطابقات محلية. البحث لا يثبت هوية شخص.", reply_markup=_menu_back_keyboard())
+        return
+
+    cards = {}
+    rows = []
+    for index, (label, item, source) in enumerate(entries[:20]):
+        phone = item.get("phone") or ""
+        if phone and not phone.startswith("NO_PHONE:"):
+            try:
+                parsed = phonenumbers.parse(phone, None)
+                info = analyze_phone_full(phone, save_lookup=False)
+                card_text = _format_menu_phone_card(
+                    phonenumbers.format_number(parsed, phonenumbers.PhoneNumberFormat.E164),
+                    info,
+                    phonenumbers.region_code_for_number(parsed),
+                )
+                card_text += f"\n\n<b>مصدر المطابقة:</b> {source}; التطابق لا يثبت هوية الشخص."
+            except Exception:
+                card_text = (
+                    f"🔎 <b>{html.escape(label)}</b>\n"
+                    f"• القيمة: {html.escape(str(item))} — المصدر: {source}\n"
+                    "• المطابقة نصية ولا تثبت هوية شخص."
+                )
+        elif source == "web_pages":
+            card_text = (
+                f"🌐 <b>{html.escape(item.get('title') or 'صفحة محفوظة')}</b>\n"
+                f"• الرابط: <a href='{html.escape(item.get('url') or '', quote=True)}'>{html.escape(item.get('url') or '')}</a>"
+                f" — المصدر: web_pages\n"
+                f"• النص: {html.escape(item.get('snippet') or '')} — المصدر: web_pages\n"
+                "• المطابقة نصية ولا تثبت هوية شخص."
+            )
+        else:
+            card_text = (
+                f"🔎 <b>{html.escape(label)}</b>\n"
+                f"• القيمة: {html.escape(str(item))} — المصدر: {source}\n"
+                "• المطابقة نصية ولا تثبت هوية شخص."
+            )
+        cards[str(index)] = card_text[:3900]
+        rows.append([{"text": label[:55], "callback_data": f"menu_card:{index}"}])
+    MENU_CARDS[chat_id] = cards
+    rows.append([{"text": "⬅️ رجوع للأرقام والأسماء", "callback_data": "menu_people"}])
+    await send_msg(
+        chat_id,
+        f"مطابقات محلية لـ <b>{html.escape(query)}</b> (لا تثبت الهوية):\n"
+        + "\n".join(f"• {html.escape(label)} — المصدر: {source}" for label, _, source in entries[:20]),
+        reply_markup={"inline_keyboard": rows},
+    )
+
+
+async def send_menu_accounts(chat_id: int, raw_number: str, region: str = "") -> None:
+    try:
+        parsed = phonenumbers.parse(raw_number.strip(), region or None)
+        if not phonenumbers.is_valid_number(parsed):
+            raise ValueError("invalid phone")
+        e164 = phonenumbers.format_number(parsed, phonenumbers.PhoneNumberFormat.E164)
+    except Exception:
+        await send_msg(chat_id, "أرسل رقمًا صالحًا للبحث عن الحسابات المحفوظة.", reply_markup=_menu_back_keyboard())
+        return
+    accounts = get_accounts_for_phone(e164)
+    lines = [f"📒 <b>الحسابات المرتبطة بـ</b> <code>{html.escape(e164)}</code>"]
+    lines.extend(
+        f"• {html.escape(item['platform'])}: {html.escape(item['account'])}"
+        + (f" — {html.escape(item['note'])}" if item.get("note") else "")
+        + " — المصدر: phone_accounts"
+        for item in accounts
+    )
+    if not accounts:
+        lines.append("• لا توجد حسابات محفوظة — المصدر: phone_accounts")
+    await send_msg(chat_id, "\n".join(lines), reply_markup=_menu_back_keyboard())
+
+
+async def _handle_people_menu_callback(cq: dict, data: str) -> bool:
+    chat_id = ((cq.get("message") or {}).get("chat") or {}).get("id")
+    if not chat_id:
+        return False
+    if data == "menu_people":
+        markup = {"inline_keyboard": [
+            [{"text": "📞 بحث بالرقم", "callback_data": "menu_number_page:0"}],
+            [{"text": "👤 بحث بالاسم", "callback_data": "menu_search_name"}],
+            [{"text": "📒 الحسابات", "callback_data": "menu_accounts"}],
+            [{"text": "⬅️ رجوع للقائمة", "callback_data": "btn_refresh"}],
+        ]}
+        await send_msg(chat_id, "📞 <b>الأرقام والأسماء</b>\nاختر نوع البحث:", reply_markup=markup)
+    elif data.startswith("menu_number_page:"):
+        page = int(data.rsplit(":", 1)[1])
+        await send_msg(chat_id, "اختر الدولة أو المنطقة لرقم الهاتف:", reply_markup=_phone_regions_keyboard(page))
+    elif data.startswith("menu_region:"):
+        _, region, page = data.split(":", 2)
+        country_code = phonenumbers.country_code_for_region(region)
+        if not country_code:
+            await send_msg(chat_id, "تعذر تحديد مفتاح الدولة.", reply_markup=_menu_back_keyboard())
+        else:
+            PENDING_MENU_INPUT[chat_id] = {"mode": "phone", "region": region}
+            await send_msg(
+                chat_id,
+                f"أرسل الرقم المحلي؛ سيتم استخدام مفتاح +{country_code}. "
+                "مثال: اليمن 77xxxxxxx يصبح +96777xxxxxxx. أرسل /cancel للإلغاء.",
+                reply_markup=_menu_back_keyboard(),
+            )
+    elif data == "menu_search_name":
+        PENDING_MENU_INPUT[chat_id] = {"mode": "name"}
+        await send_msg(chat_id, "أرسل الاسم للبحث في السجلات المحلية. أرسل /cancel للإلغاء.", reply_markup=_menu_back_keyboard())
+    elif data == "menu_accounts":
+        PENDING_MENU_INPUT[chat_id] = {"mode": "accounts"}
+        await send_msg(chat_id, "أرسل الرقم بصيغة دولية للبحث عن الحسابات المحفوظة.", reply_markup=_menu_back_keyboard())
+    elif data.startswith("menu_card:"):
+        card = MENU_CARDS.get(chat_id, {}).get(data.split(":", 1)[1])
+        if not card:
+            await send_msg(chat_id, "انتهت صلاحية هذه المطابقة. أعد البحث.", reply_markup=_menu_back_keyboard())
+        else:
+            await send_msg(chat_id, card, reply_markup=_menu_back_keyboard())
+    else:
+        return False
+    answer_callback(cq.get("id", ""))
+    return True
+
 
 async def direct_grab_to_bot(chat_id: int, target_url: str, out_dir: str | None = None):
     """سحب ملفات الصفحة وإرسالها مباشرة إلى محادثة البوت داخل مجلد خاص بالمحادثة."""
@@ -2191,6 +2635,8 @@ async def _net_callback(cq, data):
 
 async def handle_callback_query_legacy(cq: dict):
     data = cq.get("data", "") or ""
+    if await _handle_people_menu_callback(cq, data):
+        return
     if data in ("btn_net", "btn_nasr", "btn_refresh") or data.startswith("net_"):
         await _net_callback(cq, data)
         return
