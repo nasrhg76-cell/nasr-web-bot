@@ -3,9 +3,10 @@ import osent_cmd
 import asyncio
 import sqlite3
 # AUTO_IMPORTS
-import os, re, json, csv, html, shlex, subprocess, threading
+import os, re, json, csv, html, shlex, subprocess, threading, ipaddress, socket, traceback
 import requests, httpx, phonenumbers
 from datetime import datetime, timezone
+from html.parser import HTMLParser
 from urllib.parse import quote_plus, urlparse, parse_qs
 from phonenumbers import geocoder, carrier, number_type
 from phonenumbers import timezone as phone_tz
@@ -429,6 +430,17 @@ def init_db():
                 created_at TEXT NOT NULL
             )
         """)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS web_pages (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                chat_id INTEGER NOT NULL,
+                url TEXT NOT NULL,
+                title TEXT NOT NULL DEFAULT '',
+                content TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL,
+                UNIQUE(chat_id, url)
+            )
+        """)
 
         existing_cols = {r[1] for r in conn.execute("PRAGMA table_info(records)").fetchall()}
         migrations = {
@@ -691,6 +703,33 @@ def search_all(query_str: str, limit: int = 20) -> list[dict]:
                     "updated_at": "-",
                     "aliases": aliases,
                 })
+        if q_raw:
+            page_rows = conn.execute(
+                """
+                SELECT url, title, content FROM web_pages
+                WHERE url LIKE ? OR title LIKE ? OR content LIKE ?
+                ORDER BY id DESC LIMIT ?
+                """,
+                (like_raw, like_raw, like_raw, limit),
+            ).fetchall()
+            for url, title, content in page_rows:
+                content = content or ""
+                match_at = content.casefold().find(q_raw.casefold())
+                if match_at < 0:
+                    match_at = 0
+                start = max(0, match_at - 100)
+                end = min(len(content), match_at + max(len(q_raw), 1) + 140)
+                snippet = content[start:end]
+                if start:
+                    snippet = "…" + snippet
+                if end < len(content):
+                    snippet += "…"
+                results.append({
+                    "type": "web_page",
+                    "url": url,
+                    "title": title or url,
+                    "snippet": snippet,
+                })
         return results
 
 
@@ -726,6 +765,16 @@ def render_dashboard(q: str = "") -> str:
 
     rows_html = []
     for it in items:
+        if it.get("type") == "web_page":
+            page_title = html.escape(it["title"])
+            page_url = html.escape(it["url"], quote=True)
+            page_snippet = html.escape(it["snippet"])
+            rows_html.append(
+                f"<tr><td colspan='2'><a href='{page_url}' target='_blank' rel='noopener noreferrer'>{page_title}</a>"
+                f"<br><small>{page_snippet}</small></td>"
+                "<td colspan='5'>صفحة محفوظة</td></tr>"
+            )
+            continue
         names_badge = " ، ".join(
             f"<span class='tag'>{html.escape(a)}</span>" for a in it["aliases"]
         ) or "-"
@@ -813,7 +862,7 @@ def _normalize_authorized_domain(raw_domain: str) -> str:
         val = _urlparse(val).hostname or ""
     val = val.split("/")[0].split(":")[0].strip(".")
     if not _DOMAIN_RE.match(val):
-        raise ValueError("صيغة النطاق غير صالحة. أدخل نطاقاً صحيحاً مثل example.com")
+        raise ValueError("صيغة النطاق غير صالحة. أدخل نطاقاً صحيحاً مثل github.com")
     return val
 
 def _query_dns_records(domain: str) -> dict:
@@ -876,7 +925,7 @@ _DNS_WHOIS_HTML_SNIPPET = """
 <section id="dns-whois-panel" style="margin:20px 0;padding:16px;border:1px solid #334155;border-radius:10px;background:#0f172a;color:#e2e8f0;font-family:sans-serif;">
   <h3 style="margin:0 0 10px 0;">فحص DNS و WHOIS (نطاقات مصرّح بها فقط)</h3>
   <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px;">
-    <input id="dw-domain-input" type="text" placeholder="أدخل نطاقاً مصرّحاً به مثل example.com" style="flex:1;min-width:220px;padding:8px 12px;border-radius:6px;border:1px solid #475569;background:#1e293b;color:#f8fafc;" />
+    <input id="dw-domain-input" type="text" placeholder="أدخل نطاقاً مصرّحاً به مثل github.com" style="flex:1;min-width:220px;padding:8px 12px;border-radius:6px;border:1px solid #475569;background:#1e293b;color:#f8fafc;" />
     <button id="dw-run-btn" type="button" onclick="runDnsWhoisLookup()" style="padding:8px 16px;border:none;border-radius:6px;background:#2563eb;color:#fff;cursor:pointer;">فحص النطاق</button>
   </div>
   <pre id="dw-output" style="white-space:pre-wrap;word-break:break-word;background:#020617;padding:12px;border-radius:8px;border:1px solid #1e293b;max-height:420px;overflow:auto;">جاهز للفحص...</pre>
@@ -1028,7 +1077,8 @@ async def handle_message(msg: dict):
         await send_msg(chat_id, WELCOME_TXT, reply_markup=build_main_menu_keyboard())
         return
 
-    if text.startswith("/grab") or text.startswith("/pull"):
+    command = text.split(maxsplit=1)[0].split("@", 1)[0] if text else ""
+    if command in ("/grab", "/pull"):
         parts = text.split(maxsplit=1)
         if len(parts) < 2 or not parts[1].strip():
             await send_msg(
@@ -1038,29 +1088,6 @@ async def handle_message(msg: dict):
             )
             return
         await direct_grab_to_bot(chat_id, parts[1].strip(), build_chat_grab_dir(chat_id))
-        return
-    if text.startswith("/grab"):
-        parts = text.split(maxsplit=1)
-        if len(parts) < 2 or not parts[1].strip():
-            await send_msg(chat_id, "الاستخدام الصحيح:\n<code>/grab https://github.com</code>")
-            return
-        target_url = parts[1].strip()
-        await send_msg(chat_id, f"⏳ جارٍ سحب ملفات الصفحة:\n<code>{html.escape(target_url)}</code>")
-        try:
-            saved_files = await asyncio.to_thread(grab_webpage_files, target_url, "./theagent")
-        except Exception as exc:
-            await send_msg(chat_id, f"❌ تعذر سحب الصفحة:\n<code>{html.escape(str(exc))}</code>")
-            return
-
-        sent_count = 0
-        for fpath in saved_files:
-            if os.path.isfile(fpath) and os.path.getsize(fpath) > 0:
-                try:
-                    await send_doc(chat_id, fpath, caption=os.path.basename(fpath))
-                    sent_count += 1
-                except Exception:
-                    continue
-        await send_msg(chat_id, f"✅ تم إرسال <b>{sent_count}</b> ملف/ملفات من الصفحة.")
         return
 
     for cmd_prefix, tool_key, usage_text in [
@@ -1170,7 +1197,7 @@ async def handle_message(msg: dict):
             out = await asyncio.to_thread(bot_extras.run_tool, kind, chat_id, text.strip())
         await send_msg(chat_id, out, reply_markup={"inline_keyboard": [[{"text": "⬅️ أدوات الشبكة", "callback_data": "btn_net"}]]})
     elif text.split(" ")[0] in ("/ip", "/mac", "/domain", "/net"):
-        import html, bot_lookups
+        import bot_lookups
         cmd, _, arg = text.partition(" ")
         fn = {"/ip": bot_lookups.ip_info, "/mac": bot_lookups.mac_info, "/domain": bot_lookups.domain_info, "/net": bot_lookups.net_all}[cmd]
         out = await asyncio.to_thread(fn, arg.strip())
@@ -1195,24 +1222,28 @@ async def handle_message(msg: dict):
         )
     elif text.startswith("/all "):
         q = text.replace("/all ", "", 1).strip()
-        try:
-            import unified_lookup
-            res, is_ph = await asyncio.to_thread(unified_lookup.search, q)
-        except Exception as exc:
-            await send_msg(chat_id, f"تعذر البحث: {html.escape(str(exc))}")
-            return
-        if not res:
+        matches = search_all(q, limit=10)
+        if not matches:
             await send_msg(chat_id, "لا توجد بيانات مخزنة لهذا الطلب.")
             return
-        lines = [f"🗂 <b>نتائج قاعدتك لـ</b> <code>{html.escape(q)}</code>"]
-        for t, rows in res.items():
-            if t == "logs":
-                continue
-            lines.append(f"\n<b>{html.escape(t)}</b> ({len(rows)})")
-            for r in rows[:8]:
-                vals = " | ".join(f"{html.escape(str(v))}" for k, v in r.items() if v not in (None, "") and k not in ("id", "norm_alias"))
-                lines.append("• " + vals[:200])
-        await send_msg(chat_id, "\n".join(lines)[:3900])
+        blocks = []
+        for item in matches:
+            if item.get("type") == "web_page":
+                blocks.append(
+                    f"🌐 <b>{html.escape(item['title'])}</b>\n"
+                    f"<a href='{html.escape(item['url'], quote=True)}'>{html.escape(item['url'])}</a>\n"
+                    f"{html.escape(item['snippet'])}"
+                )
+            else:
+                blocks.append(
+                    f"📱 <code>{html.escape(item['phone'])}</code> — "
+                    f"{html.escape('، '.join(item['aliases']) or '-')}\n"
+                    f"📝 {html.escape(item['notes'])}"
+                )
+        await send_msg(
+            chat_id,
+            (f"🗂 <b>نتائج قاعدتك لـ</b> <code>{html.escape(q)}</code>\n\n" + "\n\n".join(blocks))[:3900],
+        )
     elif text.startswith("/search "):
         kw = text.replace("/search ", "", 1).strip()
         log_query(chat_id, "search", kw)
@@ -1222,6 +1253,13 @@ async def handle_message(msg: dict):
         else:
             blocks = []
             for m in matches:
+                if m.get("type") == "web_page":
+                    blocks.append(
+                        f"🌐 <b>{html.escape(m['title'])}</b>\n"
+                        f"<a href='{html.escape(m['url'], quote=True)}'>{html.escape(m['url'])}</a>\n"
+                        f"{html.escape(m['snippet'])}"
+                    )
+                    continue
                 names_str = "، ".join(m["aliases"]) if m["aliases"] else "-"
                 blocks.append(
                     f"📱 <code>{html.escape(m['phone'])}</code>\n"
@@ -1229,17 +1267,25 @@ async def handle_message(msg: dict):
                     f"  🌍 {html.escape(m['country'])} | 📡 {html.escape(m['operator'])} ({html.escape(m['line_type'])})\n"
                     f"  📝 ملاحظات: {html.escape(m['notes'])}"
                 )
-            await send_msg(chat_id, "📂 <b>نتائج البحث:</b>\n\n" + "\n\n".join(blocks))
+            await send_msg(chat_id, ("📂 <b>نتائج البحث:</b>\n\n" + "\n\n".join(blocks))[:3900])
     elif text.startswith("/name "):
         target_name = text.replace("/name ", "", 1).strip()
         log_query(chat_id, "name", target_name)
         matches = search_all(target_name, limit=8)
         db_section = ""
         if matches:
-            lines = [
-                f"• <code>{html.escape(m['phone'])}</code> ← {' ، '.join(html.escape(a) for a in m['aliases'])}"
-                for m in matches
-            ]
+            lines = []
+            for m in matches:
+                if m.get("type") == "web_page":
+                    lines.append(
+                        f"• 🌐 <a href='{html.escape(m['url'], quote=True)}'>{html.escape(m['title'])}</a>: "
+                        f"{html.escape(m['snippet'])}"
+                    )
+                else:
+                    lines.append(
+                        f"• <code>{html.escape(m['phone'])}</code> ← "
+                        f"{' ، '.join(html.escape(a) for a in m['aliases'])}"
+                    )
             db_section = "🗂️ <b>مطابقات في قاعدتك:</b>\n" + "\n".join(lines) + "\n\n"
         links = build_osint_links(target_name)
         await send_msg(
@@ -1280,12 +1326,14 @@ def _all_records_search(query_str: str) -> dict:
         "accounts": [],
         "records": [],
         "lookups": [],
+        "web_pages": [],
     }
     seen_names = set()
     seen_accs = set()
     seen_recs = set()
     seen_lks = set()
 
+    conn = None
     try:
         conn = sqlite3.connect(DB_PATH)
         conn.row_factory = sqlite3.Row
@@ -1301,7 +1349,7 @@ def _all_records_search(query_str: str) -> dict:
                     return True
                 if len(q_digits) >= 5:
                     vd = _norm_digits(sv)
-                    if q_digits in vd or vd in q_digits:
+                    if vd and (q_digits in vd or vd in q_digits):
                         return True
             return False
 
@@ -1324,8 +1372,8 @@ def _all_records_search(query_str: str) -> dict:
                 d = dict(r)
                 if match_row(d):
                     ph = (d.get("phone") or d.get("phone_e164") or d.get("e164") or "").strip()
-                    nm = (d.get("name") or d.get("alias") or "").strip()
-                    src_lbl = (d.get("source") or d.get("confidence") or "").strip()
+                    nm = (d.get("alias_name") or d.get("name") or d.get("alias") or "").strip()
+                    src_lbl = (d.get("source_label") or d.get("source") or d.get("confidence") or "").strip()
                     if ph:
                         out["phones"].add(ph)
                     key = (ph, nm, src_lbl)
@@ -1333,13 +1381,13 @@ def _all_records_search(query_str: str) -> dict:
                         seen_names.add(key)
                         out["names"].append({"phone": ph, "name": nm, "source": src_lbl})
 
-        if "accounts" in tables:
-            for r in cur.execute("SELECT * FROM accounts").fetchall():
+        if "phone_accounts" in tables:
+            for r in cur.execute("SELECT * FROM phone_accounts").fetchall():
                 d = dict(r)
                 if match_row(d):
                     ph = (d.get("phone") or d.get("phone_e164") or d.get("e164") or "").strip()
                     plat = (d.get("platform") or d.get("service") or d.get("network") or "حساب").strip()
-                    acc = (d.get("handle") or d.get("username") or d.get("account") or d.get("value") or d.get("url") or "").strip()
+                    acc = (d.get("account") or d.get("handle") or d.get("username") or d.get("value") or d.get("url") or "").strip()
                     nt = (d.get("note") or d.get("label") or "").strip()
                     if ph:
                         out["phones"].add(ph)
@@ -1352,8 +1400,10 @@ def _all_records_search(query_str: str) -> dict:
             for r in cur.execute("SELECT * FROM phone_lookups").fetchall():
                 d = dict(r)
                 if match_row(d):
-                    ph = (d.get("phone") or d.get("phone_e164") or d.get("e164") or "").strip()
-                    info_txt = (d.get("country") or d.get("carrier") or d.get("summary") or "").strip()
+                    ph = (d.get("e164") or d.get("phone") or d.get("phone_e164") or "").strip()
+                    info_txt = " / ".join(
+                        str(value) for value in (d.get("country_name"), d.get("carrier_name")) if value
+                    )
                     if ph:
                         out["phones"].add(ph)
                     key = (ph, info_txt)
@@ -1361,16 +1411,42 @@ def _all_records_search(query_str: str) -> dict:
                         seen_lks.add(key)
                         out["lookups"].append({"phone": ph, "info": info_txt})
 
+        if "web_pages" in tables:
+            for r in cur.execute("SELECT url, title, content FROM web_pages ORDER BY id DESC").fetchall():
+                d = dict(r)
+                if match_row(d):
+                    content = d.get("content") or ""
+                    match_at = content.casefold().find(q.casefold())
+                    if match_at < 0:
+                        match_at = 0
+                    start = max(0, match_at - 100)
+                    end = min(len(content), match_at + max(len(q), 1) + 140)
+                    snippet = content[start:end]
+                    if start:
+                        snippet = "…" + snippet
+                    if end < len(content):
+                        snippet += "…"
+                    out["web_pages"].append({
+                        "url": d.get("url") or "",
+                        "title": d.get("title") or d.get("url") or "",
+                        "snippet": snippet,
+                    })
+
         conn.close()
-    except Exception:
-        pass
+    except Exception as exc:
+        print("خطأ أثناء البحث في مخازن قاعدة البيانات:", exc)
+        if conn:
+            conn.close()
     return out
 
 def format_unified_search_report(query_str: str) -> str:
     """ينسّق تقريراً شاملاً ومرتباً من كل المخازن لأي اسم أو رقم أو كلمة."""
     data = _all_records_search(query_str)
     q_esc = html.escape(query_str.strip())
-    total_hits = len(data["phones"]) + len(data["names"]) + len(data["accounts"]) + len(data["records"]) + len(data["lookups"])
+    total_hits = (
+        len(data["phones"]) + len(data["names"]) + len(data["accounts"])
+        + len(data["records"]) + len(data["lookups"]) + len(data["web_pages"])
+    )
     if total_hits == 0:
         return (
             f"🔎 <b>نتيجة البحث عن:</b> <code>{q_esc}</code>\n"
@@ -1407,6 +1483,14 @@ def format_unified_search_report(query_str: str) -> str:
             sep = " | " if (nm and ph) else ""
             r_lines.append(f"• {nm}{sep}{ph}{nt}")
         parts.append("📝 <b>السجلات والملاحظات:</b>\n" + "\n".join(r_lines))
+    if data["web_pages"]:
+        page_lines = []
+        for item in data["web_pages"][:10]:
+            page_lines.append(
+                f"• <a href='{html.escape(item['url'], quote=True)}'>{html.escape(item['title'])}</a>\n"
+                f"  {html.escape(item['snippet'])}"
+            )
+        parts.append("🌐 <b>الصفحات المسحوبة:</b>\n" + "\n".join(page_lines))
     return "\n\n".join(parts)
 
 def build_action_keyboard(query_val: str = "", phone_e164: str = "") -> dict:
@@ -1837,32 +1921,152 @@ def run_nmap_scan(target_host: str) -> str:
 HOME_ROOT = Path.home()
 
 
+MAX_PAGE_SIZE = 2 * 1024 * 1024
+
+
+def _validate_public_http_url(url: str) -> None:
+    parsed = urlparse(url)
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.hostname:
+        raise ValueError("يُسمح فقط بروابط HTTP وHTTPS ذات مضيف صالح.")
+    if parsed.username or parsed.password:
+        raise ValueError("بيانات الدخول المضمنة في الرابط غير مسموح بها.")
+
+    hostname = parsed.hostname.rstrip(".").lower()
+    if hostname == "localhost" or hostname.endswith(".localhost") or hostname.endswith(".local"):
+        raise ValueError("العناوين المحلية غير مسموح بها.")
+
+    try:
+        addresses = {ipaddress.ip_address(hostname)}
+    except ValueError:
+        try:
+            addresses = {
+                ipaddress.ip_address(result[4][0].split("%", 1)[0])
+                for result in socket.getaddrinfo(hostname, parsed.port or (443 if parsed.scheme == "https" else 80))
+            }
+        except (OSError, ValueError) as exc:
+            raise ValueError("تعذر التحقق من عنوان المضيف.") from exc
+
+    if not addresses or any(not address.is_global for address in addresses):
+        raise ValueError("العناوين المحلية أو الخاصة غير مسموح بها.")
+
+
+def _download_public_url(url: str, headers: dict, max_bytes: int) -> tuple[str, bytes, str]:
+    current_url = url
+    for _ in range(6):
+        _validate_public_http_url(current_url)
+        response = requests.get(
+            current_url,
+            headers=headers,
+            timeout=(5, 10),
+            stream=True,
+            allow_redirects=False,
+        )
+        if response.is_redirect or response.is_permanent_redirect:
+            location = response.headers.get("Location")
+            response.close()
+            if not location:
+                raise ValueError("إعادة التوجيه لا تحتوي على وجهة.")
+            current_url = requests.compat.urljoin(current_url, location)
+            continue
+
+        try:
+            response.raise_for_status()
+            declared_size = response.headers.get("Content-Length")
+            if declared_size and int(declared_size) > max_bytes:
+                raise ValueError("حجم الصفحة يتجاوز الحد المسموح.")
+            body = bytearray()
+            for chunk in response.iter_content(chunk_size=64 * 1024):
+                body.extend(chunk)
+                if len(body) > max_bytes:
+                    raise ValueError("حجم الصفحة يتجاوز الحد المسموح.")
+            return current_url, bytes(body), response.encoding or "utf-8"
+        finally:
+            response.close()
+
+    raise ValueError("تجاوز الرابط الحد الأقصى لإعادة التوجيه.")
+
+
+class _VisiblePageText(HTMLParser):
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.title_parts = []
+        self.text_parts = []
+        self.in_title = False
+        self.hidden_tags = []
+
+    def handle_starttag(self, tag, attrs):
+        if tag in ("script", "style", "noscript"):
+            self.hidden_tags.append(tag)
+        elif tag == "title":
+            self.in_title = True
+
+    def handle_endtag(self, tag):
+        if tag == "title":
+            self.in_title = False
+        if tag in self.hidden_tags:
+            self.hidden_tags.remove(tag)
+
+    def handle_data(self, data):
+        if self.hidden_tags:
+            return
+        text = " ".join(data.split())
+        if text:
+            self.text_parts.append(text)
+            if self.in_title:
+                self.title_parts.append(text)
+
+
+def _extract_page_text(html_text: str) -> tuple[str, str]:
+    parser = _VisiblePageText()
+    parser.feed(html_text)
+    title = " ".join(parser.title_parts)
+    content = " ".join(parser.text_parts)
+    return title, content
+
+
+def _save_web_page(chat_id: int, url: str, index_path: str) -> None:
+    with open(index_path, "r", encoding="utf-8", errors="replace") as page_file:
+        title, content = _extract_page_text(page_file.read())
+    with sqlite3.connect(DB_PATH) as conn:
+        conn.execute(
+            """
+            INSERT INTO web_pages (chat_id, url, title, content, created_at)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(chat_id, url) DO UPDATE SET
+                title = excluded.title,
+                content = excluded.content,
+                created_at = excluded.created_at
+            """,
+            (chat_id, url, title, content, now_utc()),
+        )
+
+
 def grab_webpage_files(url: str, out_dir: str) -> list[str]:
     """سحب صفحة الويب والملفات المرتبطة بها وحفظها داخل مجلد خاص بالمحادثة."""
     os.makedirs(out_dir, exist_ok=True)
     headers = {
         "User-Agent": "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/120.0.0.0 Mobile Safari/537.36"
     }
-    resp = requests.get(url, headers=headers, timeout=25)
-    resp.raise_for_status()
+    final_url, page_body, encoding = _download_public_url(url, headers, MAX_PAGE_SIZE)
+    page_text = page_body.decode(encoding, errors="replace")
 
     saved: list[str] = []
     index_path = os.path.join(out_dir, "index.html")
     with open(index_path, "w", encoding="utf-8", errors="replace") as f:
-        f.write(resp.text)
+        f.write(page_text)
     saved.append(index_path)
 
-    asset_links = set(re.findall(r"""(?:href|src)=["']([^"']+?\.(?:css|js))(?:\?[^"']*)?["']""", resp.text, flags=re.I))
+    asset_links = set(re.findall(r"""(?:href|src)=["']([^"']+?\.(?:css|js))(?:\?[^"']*)?["']""", page_text, flags=re.I))
     for idx, link in enumerate(sorted(asset_links)[:10], start=1):
-        full_link = requests.compat.urljoin(url, link)
+        full_link = requests.compat.urljoin(final_url, link)
         try:
-            r_asset = requests.get(full_link, headers=headers, timeout=15)
-            if r_asset.status_code == 200 and r_asset.content:
-                base_name = os.path.basename(requests.compat.urlparse(full_link).path) or f"asset_{idx}.txt"
+            asset_url, asset_body, _ = _download_public_url(full_link, headers, MAX_PAGE_SIZE)
+            if asset_body:
+                base_name = os.path.basename(requests.compat.urlparse(asset_url).path) or f"asset_{idx}.txt"
                 safe_name = re.sub(r"[^A-Za-z0-9._-]", "_", base_name)
                 asset_path = os.path.join(out_dir, f"{idx}_{safe_name}")
                 with open(asset_path, "wb") as af:
-                    af.write(r_asset.content)
+                    af.write(asset_body)
                 saved.append(asset_path)
         except Exception:
             continue
@@ -1897,8 +2101,6 @@ async def direct_grab_to_bot(chat_id: int, target_url: str, out_dir: str | None 
     if not out_dir:
         out_dir = build_chat_grab_dir(chat_id)
     clean_url = target_url.strip()
-    if not clean_url.startswith(("http://", "https://")):
-        clean_url = "https://" + clean_url
 
     await send_msg(
         chat_id,
@@ -1913,6 +2115,12 @@ async def direct_grab_to_bot(chat_id: int, target_url: str, out_dir: str | None 
             reply_markup=build_main_menu_keyboard(),
         )
         return
+
+    index_path = os.path.join(out_dir, "index.html")
+    try:
+        await asyncio.to_thread(_save_web_page, chat_id, clean_url, index_path)
+    except Exception as exc:
+        print("تعذر حفظ محتوى الصفحة المسحوبة في قاعدة البيانات:", exc)
 
     sent_count = 0
     for fpath in saved_files:
@@ -1933,8 +2141,8 @@ async def direct_grab_to_bot(chat_id: int, target_url: str, out_dir: str | None 
 NET_TEXTS = {
     "net_ip": "🛰 فحص IP\n━━━━━━━━━━\nيعرض: الجهة المالكة للعنوان، نوع التخصيص، ونطاق العناوين (البداية والنهاية).\nالاستخدام:\n/ip 8.8.8.8",
     "net_mac": "🔌 شركة MAC\n━━━━━━━━━━\nيعرض: الشركة المصنّعة لبطاقة الشبكة من عنوان MAC.\nالاستخدام:\n/mac 44:38:39:ff:ef:57",
-    "net_domain": "🌍 معلومات نطاق\n━━━━━━━━━━\nيعرض: حالة النطاق، تاريخ التسجيل، تاريخ الانتهاء، وخوادم الأسماء.\nالاستخدام:\n/domain example.com",
-    "net_all": "🔎 شامل ببصمة نصر الرويشان\n━━━━━━━━━━\nيتعرف على نوع المُدخل تلقائياً:\n• IP: معلومات العنوان\n• MAC: الشركة المصنّعة\n• نطاق: معلوماته + عناوين IP التي يشير إليها + معلومات أول عنوان\nالاستخدام:\n/net example.com",
+    "net_domain": "🌍 معلومات نطاق\n━━━━━━━━━━\nيعرض: حالة النطاق، تاريخ التسجيل، تاريخ الانتهاء، وخوادم الأسماء.\nالاستخدام:\n/domain github.com",
+    "net_all": "🔎 شامل ببصمة نصر الرويشان\n━━━━━━━━━━\nيتعرف على نوع المُدخل تلقائياً:\n• IP: معلومات العنوان\n• MAC: الشركة المصنّعة\n• نطاق: معلوماته + عناوين IP التي يشير إليها + معلومات أول عنوان\nالاستخدام:\n/net github.com",
 }
 
 for _t in ("ip", "website", "email", "mac", "ipv6"):
@@ -2053,6 +2261,7 @@ async def bot_loop():
                                 await handle_message(item["message"])
                         except Exception as exc:
                             print("خطأ في معالجة التحديث:", exc)
+                            traceback.print_exc()
             except Exception as e:
                 print("خطأ مؤقت في الاتصال:", e)
                 await asyncio.sleep(3)
@@ -2132,7 +2341,7 @@ def handle_dns_whois_tg_command(text: str, chat_id, token: str = "") -> bool:
         _tg_send_text(
             active_token,
             chat_id,
-            f"الاستخدام: {raw_cmd} <نطاق_مصرّح_به>\nمثال: {raw_cmd} example.com",
+            f"الاستخدام: {raw_cmd} <نطاق_مصرّح_به>\nمثال: {raw_cmd} github.com",
         )
         return True
     mode = "dns" if raw_cmd == "/dns" else ("whois" if raw_cmd == "/whois" else "both")
