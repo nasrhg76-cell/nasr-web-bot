@@ -1042,6 +1042,7 @@ async def send_msg(chat_id: int, text: str, reply_markup=None):
 PENDING_NET = {}
 PENDING_MENU_INPUT = {}
 MENU_CARDS = {}
+MENU_CARD_BACK = {}
 
 WELCOME_TXT = """🛡️━━━━━━━━━━━━━━━━🛡️
       نصر الرويشان | NASR CYBER
@@ -1252,7 +1253,12 @@ async def handle_message(msg: dict):
             out += "\n\nمصدر النتائج: bot_lookups مع RDAP/DNS/MAC vendors."
         else:
             out += "\n\nمصدر النتائج: bot_extras."
-        await send_msg(chat_id, out, reply_markup={"inline_keyboard": [[{"text": "⬅️ أدوات الشبكة", "callback_data": "btn_net"}]]})
+        back_callback = "net_menu_sec" if kind in OWNER_ONLY_NETWORK_TOOLS else "menu_network"
+        await send_msg(
+            chat_id,
+            out,
+            reply_markup={"inline_keyboard": [[{"text": "⬅️ رجوع", "callback_data": back_callback}]]},
+        )
     elif text.split(" ")[0] in ("/ip", "/mac", "/domain", "/net"):
         import bot_lookups
         cmd, _, arg = text.partition(" ")
@@ -1912,7 +1918,7 @@ def render_tellwhoo_card(raw_query: str) -> tuple[str, dict]:
 def _count_unique_phones(cur) -> int:
     phones = set()
     tables = [r[0] for r in cur.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()]
-    for t in ("records", "phone_names", "accounts", "phone_lookups"):
+    for t in ("records", "phone_names", "phone_accounts", "phone_lookups"):
         if t not in tables:
             continue
         cols = [r[1] for r in cur.execute(f"PRAGMA table_info({t})").fetchall()]
@@ -1936,20 +1942,22 @@ def build_stats_report() -> str:
         cur = conn.cursor()
         phones_cnt = _count_unique_phones(cur)
         names_cnt = _safe_table_count(cur, "phone_names")
-        accs_cnt = _safe_table_count(cur, "accounts")
+        accs_cnt = _safe_table_count(cur, "phone_accounts")
         recs_cnt = _safe_table_count(cur, "records")
         lookups_cnt = _safe_table_count(cur, "phone_lookups")
+        pages_cnt = _safe_table_count(cur, "web_pages")
         conn.close()
     except Exception as e:
         return f"⚠️ تعذر قراءة إحصائيات قاعدة البيانات: <code>{html.escape(str(e))}</code>"
 
     return (
         "📊 <b>إحصائيات مخازن قاعدة البيانات</b>\n"
-        f"▫️ <b>الأرقام الفريدة:</b> <code>{phones_cnt}</code>\n"
-        f"▫️ <b>الأسماء والتسميات:</b> <code>{names_cnt}</code>\n"
-        f"▫️ <b>الحسابات المرتبطة:</b> <code>{accs_cnt}</code>\n"
-        f"▫️ <b>السجلات والملاحظات:</b> <code>{recs_cnt}</code>\n"
-        f"▫️ <b>عمليات الفحص المحفوظة:</b> <code>{lookups_cnt}</code>"
+        f"▫️ <b>الأرقام الفريدة:</b> <code>{phones_cnt}</code> — المصدر: records/phone_names/phone_accounts/phone_lookups\n"
+        f"▫️ <b>الأسماء والتسميات:</b> <code>{names_cnt}</code> — المصدر: phone_names\n"
+        f"▫️ <b>الحسابات المرتبطة:</b> <code>{accs_cnt}</code> — المصدر: phone_accounts\n"
+        f"▫️ <b>السجلات والملاحظات:</b> <code>{recs_cnt}</code> — المصدر: records\n"
+        f"▫️ <b>عمليات الفحص المحفوظة:</b> <code>{lookups_cnt}</code> — المصدر: phone_lookups\n"
+        f"▫️ <b>الصفحات المسحوبة:</b> <code>{pages_cnt}</code> — المصدر: web_pages"
     )
 
 
@@ -2140,14 +2148,11 @@ def build_main_menu_keyboard() -> dict:
     """القائمة الرئيسية مع قسم الأرقام والأسماء."""
     return {
         "inline_keyboard": [
-            [
-                {"text": "📞 الأرقام والأسماء", "callback_data": "menu_people"},
-            ],
+            [{"text": "📞 الأرقام والأسماء", "callback_data": "menu_people"}],
             [{"text": "🔎 البحث وسحب الصفحات", "callback_data": "menu_search"}],
             [{"text": "🌐 تحليل الشبكة", "callback_data": "menu_network"}],
             [{"text": "🔎 OSENT وReconDog", "callback_data": "menu_osent"}],
-            [{"text": "📥 سحب صفحة", "callback_data": "btn_grab"}, {"text": "🔄 تحديث", "callback_data": "btn_refresh"}],
-            [{"text": "👑 نصر الرويشان", "callback_data": "btn_nasr"}],
+            [{"text": "📊 الإحصائيات والتصدير", "callback_data": "menu_stats"}],
         ]
     }
 
@@ -2509,6 +2514,7 @@ async def send_menu_name_matches(chat_id: int, query: str) -> None:
         cards[str(index)] = card_text[:3900]
         rows.append([{"text": label[:55], "callback_data": f"menu_card:{index}"}])
     MENU_CARDS[chat_id] = cards
+    MENU_CARD_BACK[chat_id] = "menu_people"
     rows.append([{"text": "⬅️ رجوع للأرقام والأسماء", "callback_data": "menu_people"}])
     await send_msg(
         chat_id,
@@ -2582,7 +2588,7 @@ async def _handle_people_menu_callback(cq: dict, data: str) -> bool:
         if not card:
             await send_msg(chat_id, "انتهت صلاحية هذه المطابقة. أعد البحث.", reply_markup=_menu_back_keyboard())
         else:
-            await send_msg(chat_id, card, reply_markup=_menu_back_keyboard())
+            await send_msg(chat_id, card, reply_markup=_menu_back_keyboard(MENU_CARD_BACK.get(chat_id, "menu_people")))
     else:
         return False
     answer_callback(cq.get("id", ""))
@@ -2666,6 +2672,7 @@ async def send_menu_all_results(chat_id: int, query: str) -> None:
         summaries.append(f"• {html.escape(label)} — المصدر: {source_name}")
 
     MENU_CARDS[chat_id] = cards
+    MENU_CARD_BACK[chat_id] = "menu_search"
     rows.append([{"text": "⬅️ رجوع", "callback_data": "menu_search"}])
     await send_msg(
         chat_id,
@@ -2725,6 +2732,7 @@ async def _handle_search_menu_callback(cq: dict, data: str) -> bool:
                 )
                 rows.append([{"text": label[:55], "callback_data": f"menu_card:{index}"}])
             MENU_CARDS[chat_id] = cards
+            MENU_CARD_BACK[chat_id] = "menu_search"
             rows.append([{"text": "⬅️ رجوع", "callback_data": "menu_search"}])
             await send_msg(
                 chat_id,
@@ -2815,6 +2823,60 @@ async def _handle_osent_menu_callback(cq: dict, data: str) -> bool:
             "اختر خيارًا لعرض وصفه. هذه الشاشة لا تبدأ أي فحص.",
             reply_markup=_build_dog_info_keyboard(),
         )
+    else:
+        return False
+    answer_callback(cq.get("id", ""))
+    return True
+
+
+async def _handle_stats_menu_callback(cq: dict, data: str) -> bool:
+    chat_id = ((cq.get("message") or {}).get("chat") or {}).get("id")
+    if not chat_id:
+        return False
+    if data == "menu_stats":
+        rows = [
+            [{"text": "📊 عرض الإحصائيات", "callback_data": "menu_stats_view"}],
+        ]
+        if OWNER_CHAT_ID and OWNER_CHAT_ID.isdecimal():
+            rows.append([
+                {"text": "📤 تصدير JSON", "callback_data": "menu_export_json"},
+                {"text": "📤 تصدير CSV", "callback_data": "menu_export_csv"},
+            ])
+        rows.append([{"text": "⬅️ رجوع للقائمة", "callback_data": "btn_refresh"}])
+        await send_msg(
+            chat_id,
+            "📊 <b>الإحصائيات والتصدير</b>\n"
+            "التصدير يحتوي البيانات المحلية؛ أزراره متاحة لمالك البوت فقط عند ضبط OWNER_CHAT_ID.",
+            reply_markup={"inline_keyboard": rows},
+        )
+    elif data == "menu_stats_view":
+        await send_msg(
+            chat_id,
+            build_stats_report(),
+            reply_markup=_menu_back_keyboard("menu_stats"),
+        )
+    elif data in ("menu_export_json", "menu_export_csv"):
+        if not _is_owner_account((cq.get("from") or {}).get("id")):
+            await send_msg(chat_id, "تصدير قاعدة البيانات متاح لمالك البوت فقط.")
+            answer_callback(cq.get("id", ""))
+            return True
+        fmt = "json" if data.endswith("json") else "csv"
+        info_msg = export_database_file(fmt)
+        match = re.search(r"<code>([^<]+)</code>", info_msg)
+        out_file = match.group(1) if match else ""
+        if not out_file or not Path(out_file).is_file():
+            await send_msg(chat_id, info_msg, reply_markup=_menu_back_keyboard("menu_stats"))
+        else:
+            sent = await send_doc(
+                chat_id,
+                out_file,
+                caption=(info_msg + "\nالمصدر: export_database_file؛ أسماء الجداول والأعمدة في الملف تحدد مصدر كل سجل.")[:1024],
+            )
+            await send_msg(
+                chat_id,
+                "تم إرسال التصدير." if sent else "تعذر إرسال ملف التصدير.",
+                reply_markup=_menu_back_keyboard("menu_stats"),
+            )
     else:
         return False
     answer_callback(cq.get("id", ""))
@@ -2936,7 +2998,8 @@ async def _net_callback(cq, data):
             PENDING_MENU_INPUT.pop(chat_id, None)
             PENDING_NET[chat_id] = data
             text += "\n\n✍️ أرسل الآن القيمة في رسالة عادية."
-        kb = {"inline_keyboard": [[{"text": "⬅️ أدوات الشبكة", "callback_data": "btn_net"}]]}
+        back_callback = "net_menu_sec" if data in OWNER_ONLY_NETWORK_TOOLS else "menu_network"
+        kb = {"inline_keyboard": [[{"text": "⬅️ رجوع", "callback_data": back_callback}]]}
     await asyncio.to_thread(_post, "sendMessage", {"chat_id": chat_id, "text": text, "reply_markup": kb})
 
 
@@ -2949,6 +3012,8 @@ async def handle_callback_query_legacy(cq: dict):
     if await _handle_network_menu_callback(cq, data):
         return
     if await _handle_osent_menu_callback(cq, data):
+        return
+    if await _handle_stats_menu_callback(cq, data):
         return
     if data in ("btn_net", "btn_nasr", "btn_refresh") or data.startswith("net_"):
         await _net_callback(cq, data)
