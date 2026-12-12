@@ -16,11 +16,20 @@ load_dotenv()
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
 DB_PATH = os.getenv("DB_PATH", "osint_bot.db").strip()
 OWNER_NAME = os.getenv("OWNER_NAME", "Nasr").strip()
+OWNER_CHAT_ID = os.getenv("OWNER_CHAT_ID", "").strip()
 TELEGRAM_API = f"https://api.telegram.org/bot{BOT_TOKEN}"
 # AUTO_FIX2
 import shutil
 from urllib.parse import quote
 API_URL = TELEGRAM_API
+
+
+def _is_owner_account(user_id) -> bool:
+    return bool(OWNER_CHAT_ID and OWNER_CHAT_ID.isdecimal() and str(user_id) == OWNER_CHAT_ID)
+
+
+OWNER_ONLY_COMMANDS = {"/sqlmap", "/redhawk"}
+OWNER_ONLY_NETWORK_TOOLS = {"net_menu_sec", "net_ssl", "net_hdr", "net_url", "net_mail"}
 
 
 def strip_ansi_codes(text):
@@ -1083,6 +1092,7 @@ async def handle_message(msg: dict):
         return
     if text == "/cancel" and chat_id in PENDING_MENU_INPUT:
         PENDING_MENU_INPUT.pop(chat_id, None)
+        PENDING_NET.pop(chat_id, None)
         await send_msg(chat_id, "تم إلغاء الإدخال.", reply_markup=build_main_menu_keyboard())
         return
 
@@ -1099,6 +1109,13 @@ async def handle_message(msg: dict):
             await send_menu_all_results(chat_id, text)
         elif pending_menu["mode"] == "grab_url":
             await direct_grab_to_bot(chat_id, text.strip(), build_chat_grab_dir(chat_id))
+        elif pending_menu["mode"] in ("dns", "whois"):
+            result = await asyncio.to_thread(
+                _format_dns_whois_for_telegram,
+                text.strip(),
+                pending_menu["mode"],
+            )
+            await send_msg(chat_id, result[:3900], reply_markup=_menu_back_keyboard("menu_network"))
         return
 
     command = text.split(maxsplit=1)[0].split("@", 1)[0] if text else ""
@@ -1120,6 +1137,9 @@ async def handle_message(msg: dict):
         ("/redhawk", "redhawk", "مثال: <code>/redhawk --help</code>"),
     ]:
         if text == cmd_prefix or text.startswith(cmd_prefix + " "):
+            if cmd_prefix in OWNER_ONLY_COMMANDS and not _is_owner_account((msg.get("from") or {}).get("id")):
+                await send_msg(chat_id, "هذه الأداة متاحة لمالك البوت فقط.")
+                return
             raw_args = text[len(cmd_prefix):].strip()
             if not raw_args:
                 await send_msg(chat_id, f"الاستخدام الصحيح:\n{usage_text}")
@@ -1214,11 +1234,20 @@ async def handle_message(msg: dict):
     elif text and not text.startswith("/") and PENDING_NET.get(chat_id):
         import bot_lookups
         kind = PENDING_NET.pop(chat_id)
+        if kind in OWNER_ONLY_NETWORK_TOOLS and not _is_owner_account((msg.get("from") or {}).get("id")):
+            await send_msg(chat_id, "هذه الأداة متاحة لمالك البوت فقط.")
+            return
         import bot_extras
         if kind.startswith("net_os_"):
             out = await asyncio.to_thread(osent_cmd.run, "/osent " + kind[7:] + " " + text.strip())
         else:
             out = await asyncio.to_thread(bot_extras.run_tool, kind, chat_id, text.strip())
+        if kind.startswith("net_os_"):
+            out += "\n\nمصدر النتائج: OSENT المحلي."
+        elif kind in ("net_ip", "net_mac", "net_domain", "net_all"):
+            out += "\n\nمصدر النتائج: bot_lookups مع RDAP/DNS/MAC vendors."
+        else:
+            out += "\n\nمصدر النتائج: bot_extras."
         await send_msg(chat_id, out, reply_markup={"inline_keyboard": [[{"text": "⬅️ أدوات الشبكة", "callback_data": "btn_net"}]]})
     elif text.split(" ")[0] in ("/ip", "/mac", "/domain", "/net"):
         import bot_lookups
@@ -2111,9 +2140,8 @@ def build_main_menu_keyboard() -> dict:
                 {"text": "📞 الأرقام والأسماء", "callback_data": "menu_people"},
             ],
             [{"text": "🔎 البحث وسحب الصفحات", "callback_data": "menu_search"}],
-            [{"text": "🌐 أدوات الشبكة", "callback_data": "btn_net"}, {"text": "🐶 ReconDog", "callback_data": "btn_dog"}],
+            [{"text": "🌐 تحليل الشبكة", "callback_data": "menu_network"}, {"text": "🐶 ReconDog", "callback_data": "btn_dog"}],
             [{"text": "📥 سحب صفحة", "callback_data": "btn_grab"}, {"text": "🔄 تحديث", "callback_data": "btn_refresh"}],
-            [{"text": "🛡️ أدوات الحماية", "callback_data": "net_menu_sec"}],
             [{"text": "👑 نصر الرويشان", "callback_data": "btn_nasr"}],
         ]
     }
@@ -2528,6 +2556,7 @@ async def _handle_people_menu_callback(cq: dict, data: str) -> bool:
         if not country_code:
             await send_msg(chat_id, "تعذر تحديد مفتاح الدولة.", reply_markup=_menu_back_keyboard())
         else:
+            PENDING_NET.pop(chat_id, None)
             PENDING_MENU_INPUT[chat_id] = {"mode": "phone", "region": region}
             await send_msg(
                 chat_id,
@@ -2536,9 +2565,11 @@ async def _handle_people_menu_callback(cq: dict, data: str) -> bool:
                 reply_markup=_menu_back_keyboard(),
             )
     elif data == "menu_search_name":
+        PENDING_NET.pop(chat_id, None)
         PENDING_MENU_INPUT[chat_id] = {"mode": "name"}
         await send_msg(chat_id, "أرسل الاسم للبحث في السجلات المحلية. أرسل /cancel للإلغاء.", reply_markup=_menu_back_keyboard())
     elif data == "menu_accounts":
+        PENDING_NET.pop(chat_id, None)
         PENDING_MENU_INPUT[chat_id] = {"mode": "accounts"}
         await send_msg(chat_id, "أرسل الرقم بصيغة دولية للبحث عن الحسابات المحفوظة.", reply_markup=_menu_back_keyboard())
     elif data.startswith("menu_card:"):
@@ -2651,6 +2682,7 @@ async def _handle_search_menu_callback(cq: dict, data: str) -> bool:
         ]}
         await send_msg(chat_id, "🔎 <b>البحث وسحب الصفحات</b>", reply_markup=markup)
     elif data == "menu_search_all":
+        PENDING_NET.pop(chat_id, None)
         PENDING_MENU_INPUT[chat_id] = {"mode": "search_all"}
         await send_msg(
             chat_id,
@@ -2695,11 +2727,45 @@ async def _handle_search_menu_callback(cq: dict, data: str) -> bool:
                 reply_markup={"inline_keyboard": rows},
             )
     elif data == "menu_grab":
+        PENDING_NET.pop(chat_id, None)
         PENDING_MENU_INPUT[chat_id] = {"mode": "grab_url"}
         await send_msg(
             chat_id,
             "أرسل رابط صفحة HTTP أو HTTPS عامة لسحبها. /cancel للإلغاء.",
             reply_markup=_menu_back_keyboard("menu_search"),
+        )
+    else:
+        return False
+    answer_callback(cq.get("id", ""))
+    return True
+
+
+async def _handle_network_menu_callback(cq: dict, data: str) -> bool:
+    chat_id = ((cq.get("message") or {}).get("chat") or {}).get("id")
+    if not chat_id:
+        return False
+    if data == "menu_network":
+        rows = [
+            [{"text": "🛰 IP", "callback_data": "net_ip"}, {"text": "🔌 MAC", "callback_data": "net_mac"}],
+            [{"text": "🌍 النطاق", "callback_data": "net_domain"}, {"text": "🔎 بحث شامل للشبكة", "callback_data": "net_all"}],
+            [{"text": "🔎 DNS", "callback_data": "menu_dns"}, {"text": "📄 WHOIS", "callback_data": "menu_whois"}],
+        ]
+        if _is_owner_account((cq.get("from") or {}).get("id")):
+            rows.append([{"text": "🛡️ أدوات الحماية (مالك البوت)", "callback_data": "net_menu_sec"}])
+        rows.append([{"text": "⬅️ رجوع للقائمة", "callback_data": "btn_refresh"}])
+        await send_msg(
+            chat_id,
+            "🌐 <b>تحليل الشبكة</b>\nالمصادر: bot_lookups وDNS/WHOIS المتاحان في المشروع.",
+            reply_markup={"inline_keyboard": rows},
+        )
+    elif data in ("menu_dns", "menu_whois"):
+        mode = "dns" if data == "menu_dns" else "whois"
+        PENDING_NET.pop(chat_id, None)
+        PENDING_MENU_INPUT[chat_id] = {"mode": mode}
+        await send_msg(
+            chat_id,
+            "أرسل نطاقًا عامًا للاستعلام. النتائج من DNS/WHOIS؛ أرسل /cancel للإلغاء.",
+            reply_markup=_menu_back_keyboard("menu_network"),
         )
     else:
         return False
@@ -2768,6 +2834,13 @@ async def _net_callback(cq, data):
     if not chat_id:
         return
     import bot_extras
+    if data in OWNER_ONLY_NETWORK_TOOLS and not _is_owner_account((cq.get("from") or {}).get("id")):
+        await asyncio.to_thread(
+            _post,
+            "sendMessage",
+            {"chat_id": chat_id, "text": "هذه الأداة متاحة لمالك البوت فقط."},
+        )
+        return
     if data in bot_extras.MENUS:
         text, kb = bot_extras.MENUS[data]
     elif data == "btn_refresh":
@@ -2775,7 +2848,13 @@ async def _net_callback(cq, data):
         kb = build_main_menu_keyboard()
     elif data == "btn_nasr":
         text = HUB_TXT
-        kb = HUB_KB
+        rows = [
+            row for row in HUB_KB["inline_keyboard"]
+            if not any(button.get("callback_data") == "net_menu_sec" for button in row)
+        ]
+        if _is_owner_account((cq.get("from") or {}).get("id")):
+            rows.append([{"text": "🛡️ أدوات الحماية", "callback_data": "net_menu_sec"}])
+        kb = {"inline_keyboard": rows}
     elif data == "btn_net":
         text = ("🌐 أدوات الشبكة\n━━━━━━━━━━\n"
                 "🛰 فحص IP: الجهة المالكة ونطاق العناوين\n"
@@ -2794,6 +2873,7 @@ async def _net_callback(cq, data):
     else:
         text = {**NET_TEXTS, **bot_extras.EXTRA_TEXTS}.get(data, "خيار غير معروف.")
         if data in NET_TEXTS or data in bot_extras.EXTRA_TEXTS:
+            PENDING_MENU_INPUT.pop(chat_id, None)
             PENDING_NET[chat_id] = data
             text += "\n\n✍️ أرسل الآن القيمة في رسالة عادية."
         kb = {"inline_keyboard": [[{"text": "⬅️ أدوات الشبكة", "callback_data": "btn_net"}]]}
@@ -2805,6 +2885,8 @@ async def handle_callback_query_legacy(cq: dict):
     if await _handle_people_menu_callback(cq, data):
         return
     if await _handle_search_menu_callback(cq, data):
+        return
+    if await _handle_network_menu_callback(cq, data):
         return
     if data in ("btn_net", "btn_nasr", "btn_refresh") or data.startswith("net_"):
         await _net_callback(cq, data)
@@ -2905,15 +2987,15 @@ def _format_dns_whois_for_telegram(raw_domain: str, mode: str = "both") -> str:
         for rtype in ("A", "AAAA", "NS", "MX", "TXT"):
             vals = dns_data.get(rtype) or []
             joined = ", ".join(str(x) for x in vals) if vals else "لا توجد سجلات"
-            lines.append(f"• {rtype}: {joined}")
+            lines.append(f"• {rtype}: {joined} — المصدر: DNS")
         if dns_data.get("error"):
-            lines.append(f"• ملاحظة DNS: {dns_data['error']}")
+            lines.append(f"• ملاحظة DNS: {dns_data['error']} — المصدر: DNS")
     if mode in ("both", "whois"):
         w_text = (res.get("whois") or "").strip()
         if len(w_text) > 2500:
             w_text = w_text[:2500] + "\n... (تم اختصار المخرجات الطويلة)"
         lines.append("\n📄 بيانات WHOIS:")
-        lines.append(w_text or "لا توجد بيانات متاحة")
+        lines.append((w_text or "لا توجد بيانات متاحة") + " — المصدر: WHOIS")
     return "\n".join(lines)
 
 def _tg_send_text(token: str, chat_id, text: str) -> None:
