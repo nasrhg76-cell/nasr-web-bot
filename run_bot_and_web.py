@@ -282,15 +282,15 @@ def handle_callback_query(cq: dict) -> None:
         if not info:
             send_msg(chat_id, f"الخيار {opt} غير معروف.", parse_mode="HTML")
             return
-        name, desc, when_use, out_desc, cmd_ex = info
+        name, desc, when_use, out_desc, _ = info
         details_msg = (
             f"📌 <b>{name}</b>\n"
             f"━━━━━━━━━━━━━━\n"
             f"• <b>الوظيفة:</b> {desc}\n"
             f"• <b>متى يُستخدم:</b> {when_use}\n"
             f"• <b>ماذا يخرج:</b> {out_desc}\n"
-            f"• <b>أمر التشغيل الجاهز:</b>\n<code>{cmd_ex}</code>\n"
-            f"<i>(استبدل الهدف_المسموح بهدفك المصرّح لك بفحصه فقط)</i>"
+            "• معلومات تعريفية فقط؛ لا يتم تشغيل فحص من هذه القائمة.\n"
+            "المصدر: وصف خيارات ReconDog في المشروع."
         )
         write_bot_log("MENU_SELECT", f"chat={chat_id} opt={opt}")
         send_msg(chat_id, details_msg, parse_mode="HTML")
@@ -1109,6 +1109,10 @@ async def handle_message(msg: dict):
             await send_menu_all_results(chat_id, text)
         elif pending_menu["mode"] == "grab_url":
             await direct_grab_to_bot(chat_id, text.strip(), build_chat_grab_dir(chat_id))
+        elif pending_menu["mode"] == "osent":
+            query_type = pending_menu["query_type"]
+            out = await asyncio.to_thread(osent_cmd.run, f"/osent {query_type} {text.strip()}")
+            await send_msg(chat_id, out + "\n\nمصدر النتائج: OSENT المحلي.", reply_markup=_menu_back_keyboard("menu_osent"))
         elif pending_menu["mode"] in ("dns", "whois"):
             result = await asyncio.to_thread(
                 _format_dns_whois_for_telegram,
@@ -2140,7 +2144,8 @@ def build_main_menu_keyboard() -> dict:
                 {"text": "📞 الأرقام والأسماء", "callback_data": "menu_people"},
             ],
             [{"text": "🔎 البحث وسحب الصفحات", "callback_data": "menu_search"}],
-            [{"text": "🌐 تحليل الشبكة", "callback_data": "menu_network"}, {"text": "🐶 ReconDog", "callback_data": "btn_dog"}],
+            [{"text": "🌐 تحليل الشبكة", "callback_data": "menu_network"}],
+            [{"text": "🔎 OSENT وReconDog", "callback_data": "menu_osent"}],
             [{"text": "📥 سحب صفحة", "callback_data": "btn_grab"}, {"text": "🔄 تحديث", "callback_data": "btn_refresh"}],
             [{"text": "👑 نصر الرويشان", "callback_data": "btn_nasr"}],
         ]
@@ -2773,6 +2778,61 @@ async def _handle_network_menu_callback(cq: dict, data: str) -> bool:
     return True
 
 
+async def _handle_osent_menu_callback(cq: dict, data: str) -> bool:
+    chat_id = ((cq.get("message") or {}).get("chat") or {}).get("id")
+    if not chat_id:
+        return False
+    if data == "menu_osent":
+        rows = [
+            [{"text": "IP", "callback_data": "menu_osent_type:ip"}, {"text": "IPv6", "callback_data": "menu_osent_type:ipv6"}],
+            [{"text": "موقع", "callback_data": "menu_osent_type:website"}, {"text": "بريد إلكتروني", "callback_data": "menu_osent_type:email"}],
+            [{"text": "MAC", "callback_data": "menu_osent_type:mac"}, {"text": "هاتف", "callback_data": "menu_osent_type:phone"}],
+            [{"text": "📖 ReconDog (معلومات الأدوات)", "callback_data": "menu_dog_info"}],
+            [{"text": "⬅️ رجوع للقائمة", "callback_data": "btn_refresh"}],
+        ]
+        await send_msg(
+            chat_id,
+            "🔎 <b>OSENT وReconDog</b>\n"
+            "OSENT يستعلم من محرك المشروع المحلي. شاشة ReconDog تعرض تعريفات الخيارات فقط.",
+            reply_markup={"inline_keyboard": rows},
+        )
+    elif data.startswith("menu_osent_type:"):
+        query_type = data.split(":", 1)[1]
+        if query_type not in ("ip", "ipv6", "website", "email", "mac", "phone"):
+            await send_msg(chat_id, "نوع OSENT غير معروف.", reply_markup=_menu_back_keyboard("menu_osent"))
+        else:
+            PENDING_NET.pop(chat_id, None)
+            PENDING_MENU_INPUT[chat_id] = {"mode": "osent", "query_type": query_type}
+            await send_msg(
+                chat_id,
+                f"أرسل قيمة {html.escape(query_type)} للاستعلام عبر OSENT المحلي. /cancel للإلغاء.",
+                reply_markup=_menu_back_keyboard("menu_osent"),
+            )
+    elif data == "menu_dog_info":
+        await send_msg(
+            chat_id,
+            "🐶 <b>خيارات ReconDog — معلومات فقط</b>\n"
+            "اختر خيارًا لعرض وصفه. هذه الشاشة لا تبدأ أي فحص.",
+            reply_markup=_build_dog_info_keyboard(),
+        )
+    else:
+        return False
+    answer_callback(cq.get("id", ""))
+    return True
+
+
+def _build_dog_info_keyboard() -> dict:
+    keys = sorted(DOG_OPTION_DETAILS, key=int)
+    rows = []
+    for index in range(0, len(keys), 2):
+        rows.append([
+            {"text": DOG_OPTION_DETAILS[key][0], "callback_data": f"dog_info:{key}"}
+            for key in keys[index:index + 2]
+        ])
+    rows.append([{"text": "⬅️ رجوع", "callback_data": "menu_osent"}])
+    return {"inline_keyboard": rows}
+
+
 async def direct_grab_to_bot(chat_id: int, target_url: str, out_dir: str | None = None):
     """سحب ملفات الصفحة وإرسالها مباشرة إلى محادثة البوت داخل مجلد خاص بالمحادثة."""
     if not out_dir:
@@ -2822,7 +2882,7 @@ NET_TEXTS = {
     "net_all": "🔎 شامل ببصمة نصر الرويشان\n━━━━━━━━━━\nيتعرف على نوع المُدخل تلقائياً:\n• IP: معلومات العنوان\n• MAC: الشركة المصنّعة\n• نطاق: معلوماته + عناوين IP التي يشير إليها + معلومات أول عنوان\nالاستخدام:\n/net github.com",
 }
 
-for _t in ("ip", "website", "email", "mac", "ipv6"):
+for _t in ("ip", "website", "email", "mac", "ipv6", "phone"):
     NET_TEXTS["net_os_" + _t] = "🔎 OSENT - " + _t + "\n━━━━━━━━━━\nبحث عبر محرك OSENT المحلي."
 
 async def _net_callback(cq, data):
@@ -2888,6 +2948,8 @@ async def handle_callback_query_legacy(cq: dict):
         return
     if await _handle_network_menu_callback(cq, data):
         return
+    if await _handle_osent_menu_callback(cq, data):
+        return
     if data in ("btn_net", "btn_nasr", "btn_refresh") or data.startswith("net_"):
         await _net_callback(cq, data)
         return
@@ -2917,9 +2979,12 @@ async def _legacy_orig(cq: dict):
     if data in responses:
         await send_msg(chat_id, responses[data], reply_markup=build_main_menu_keyboard())
     elif data == "btn_dog":
-        await send_msg(chat_id, "⏳ جارٍ تشغيل <b>ReconDog</b>...")
-        out = await asyncio.to_thread(run_security_tool, "recondog", [], 60, "0\n")
-        await send_msg(chat_id, f"<pre>{html.escape(out)}</pre>", reply_markup=build_main_menu_keyboard())
+        await send_msg(
+            chat_id,
+            "🐶 <b>خيارات ReconDog — معلومات فقط</b>\n"
+            "اختر خيارًا لعرض وصفه. هذه الشاشة لا تبدأ أي فحص.",
+            reply_markup=_build_dog_info_keyboard(),
+        )
 
     if cq_id:
         try:
