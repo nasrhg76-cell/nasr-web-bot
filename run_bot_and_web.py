@@ -16,11 +16,20 @@ load_dotenv()
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
 DB_PATH = os.getenv("DB_PATH", "osint_bot.db").strip()
 OWNER_NAME = os.getenv("OWNER_NAME", "Nasr").strip()
+OWNER_CHAT_ID = os.getenv("OWNER_CHAT_ID", "").strip()
 TELEGRAM_API = f"https://api.telegram.org/bot{BOT_TOKEN}"
 # AUTO_FIX2
 import shutil
 from urllib.parse import quote
 API_URL = TELEGRAM_API
+
+
+def _is_owner_account(user_id) -> bool:
+    return bool(OWNER_CHAT_ID and OWNER_CHAT_ID.isdecimal() and str(user_id) == OWNER_CHAT_ID)
+
+
+OWNER_ONLY_COMMANDS = {"/sqlmap", "/redhawk"}
+OWNER_ONLY_NETWORK_TOOLS = {"net_menu_sec", "net_ssl", "net_hdr", "net_url", "net_mail"}
 
 
 def strip_ansi_codes(text):
@@ -273,15 +282,15 @@ def handle_callback_query(cq: dict) -> None:
         if not info:
             send_msg(chat_id, f"الخيار {opt} غير معروف.", parse_mode="HTML")
             return
-        name, desc, when_use, out_desc, cmd_ex = info
+        name, desc, when_use, out_desc, _ = info
         details_msg = (
             f"📌 <b>{name}</b>\n"
             f"━━━━━━━━━━━━━━\n"
             f"• <b>الوظيفة:</b> {desc}\n"
             f"• <b>متى يُستخدم:</b> {when_use}\n"
             f"• <b>ماذا يخرج:</b> {out_desc}\n"
-            f"• <b>أمر التشغيل الجاهز:</b>\n<code>{cmd_ex}</code>\n"
-            f"<i>(استبدل الهدف_المسموح بهدفك المصرّح لك بفحصه فقط)</i>"
+            "• معلومات تعريفية فقط؛ لا يتم تشغيل فحص من هذه القائمة.\n"
+            "المصدر: وصف خيارات ReconDog في المشروع."
         )
         write_bot_log("MENU_SELECT", f"chat={chat_id} opt={opt}")
         send_msg(chat_id, details_msg, parse_mode="HTML")
@@ -394,6 +403,17 @@ def init_db():
                 notes TEXT,
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL
+            )
+        """)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS phone_accounts (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                phone TEXT NOT NULL,
+                platform TEXT NOT NULL,
+                account TEXT NOT NULL,
+                note TEXT DEFAULT '',
+                created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+                UNIQUE(phone, platform, account)
             )
         """)
         conn.execute("""
@@ -1020,6 +1040,9 @@ async def send_msg(chat_id: int, text: str, reply_markup=None):
 
 
 PENDING_NET = {}
+PENDING_MENU_INPUT = {}
+MENU_CARDS = {}
+MENU_CARD_BACK = {}
 
 WELCOME_TXT = """🛡️━━━━━━━━━━━━━━━━🛡️
       نصر الرويشان | NASR CYBER
@@ -1061,20 +1084,50 @@ async def handle_message(msg: dict):
         return
     chat_id = msg["chat"]["id"]
     text = msg["text"].strip()
+    if text in ("/start", "/menu"):
+        PENDING_MENU_INPUT.pop(chat_id, None)
+        PENDING_NET.pop(chat_id, None)
+        await send_msg(chat_id, WELCOME_TXT, reply_markup=build_main_menu_keyboard())
+        return
+    if text == "/cancel" and (chat_id in PENDING_MENU_INPUT or chat_id in PENDING_NET):
+        PENDING_MENU_INPUT.pop(chat_id, None)
+        PENDING_NET.pop(chat_id, None)
+        await send_msg(chat_id, "تم إلغاء الإدخال.", reply_markup=build_main_menu_keyboard())
+        return
+
+    if text.startswith("/") and (chat_id in PENDING_MENU_INPUT or chat_id in PENDING_NET):
+        PENDING_MENU_INPUT.pop(chat_id, None)
+        PENDING_NET.pop(chat_id, None)
+
     if text.lower().startswith(("/dns", "/whois", "/lookup")):
         _tok = TELEGRAM_API.rsplit("/bot", 1)[-1]
         if await asyncio.to_thread(handle_dns_whois_tg_command, text, msg["chat"]["id"], _tok):
             return
-    if text in ("/start", "/menu"):
-        welcome_txt = (
-            "🧭 <b>القائمة الرئيسية للبوت</b>\n"
-            "اختر من الأزرار أدناه أو أرسل الأمر مباشرة:\n"
-            "• <code>/phone +9677XXXXXXX</code> — بحث بالأرقام\n"
-            "• <code>/name الاسم الكامل</code> — بحث بالاسم\n"
-            "• <code>/search كلمة_أو_رقم</code> — بحث شامل\n"
-            "• <code>/grab https://github.com</code> — سحب صفحة"
-        )
-        await send_msg(chat_id, WELCOME_TXT, reply_markup=build_main_menu_keyboard())
+
+    pending_menu = PENDING_MENU_INPUT.get(chat_id)
+    if pending_menu and not text.startswith("/"):
+        PENDING_MENU_INPUT.pop(chat_id, None)
+        if pending_menu["mode"] == "phone":
+            await send_menu_phone_card(chat_id, text, pending_menu["region"])
+        elif pending_menu["mode"] == "name":
+            await send_menu_name_matches(chat_id, text)
+        elif pending_menu["mode"] == "accounts":
+            await send_menu_accounts(chat_id, text, pending_menu.get("region", ""))
+        elif pending_menu["mode"] == "search_all":
+            await send_menu_all_results(chat_id, text)
+        elif pending_menu["mode"] == "grab_url":
+            await direct_grab_to_bot(chat_id, text.strip(), build_chat_grab_dir(chat_id))
+        elif pending_menu["mode"] == "osent":
+            query_type = pending_menu["query_type"]
+            out = await asyncio.to_thread(osent_cmd.run, f"/osent {query_type} {text.strip()}")
+            await send_msg(chat_id, out + "\n\nمصدر النتائج: OSENT المحلي.", reply_markup=_menu_back_keyboard("menu_osent"))
+        elif pending_menu["mode"] in ("dns", "whois"):
+            result = await asyncio.to_thread(
+                _format_dns_whois_for_telegram,
+                text.strip(),
+                pending_menu["mode"],
+            )
+            await send_msg(chat_id, result[:3900], reply_markup=_menu_back_keyboard("menu_network"))
         return
 
     command = text.split(maxsplit=1)[0].split("@", 1)[0] if text else ""
@@ -1096,6 +1149,9 @@ async def handle_message(msg: dict):
         ("/redhawk", "redhawk", "مثال: <code>/redhawk --help</code>"),
     ]:
         if text == cmd_prefix or text.startswith(cmd_prefix + " "):
+            if cmd_prefix in OWNER_ONLY_COMMANDS and not _is_owner_account((msg.get("from") or {}).get("id")):
+                await send_msg(chat_id, "هذه الأداة متاحة لمالك البوت فقط.")
+                return
             raw_args = text[len(cmd_prefix):].strip()
             if not raw_args:
                 await send_msg(chat_id, f"الاستخدام الصحيح:\n{usage_text}")
@@ -1190,12 +1246,26 @@ async def handle_message(msg: dict):
     elif text and not text.startswith("/") and PENDING_NET.get(chat_id):
         import bot_lookups
         kind = PENDING_NET.pop(chat_id)
+        if kind in OWNER_ONLY_NETWORK_TOOLS and not _is_owner_account((msg.get("from") or {}).get("id")):
+            await send_msg(chat_id, "هذه الأداة متاحة لمالك البوت فقط.")
+            return
         import bot_extras
         if kind.startswith("net_os_"):
             out = await asyncio.to_thread(osent_cmd.run, "/osent " + kind[7:] + " " + text.strip())
         else:
             out = await asyncio.to_thread(bot_extras.run_tool, kind, chat_id, text.strip())
-        await send_msg(chat_id, out, reply_markup={"inline_keyboard": [[{"text": "⬅️ أدوات الشبكة", "callback_data": "btn_net"}]]})
+        if kind.startswith("net_os_"):
+            out += "\n\nمصدر النتائج: OSENT المحلي."
+        elif kind in ("net_ip", "net_mac", "net_domain", "net_all"):
+            out += "\n\nمصدر النتائج: bot_lookups مع RDAP/DNS/MAC vendors."
+        else:
+            out += "\n\nمصدر النتائج: bot_extras."
+        back_callback = "net_menu_sec" if kind in OWNER_ONLY_NETWORK_TOOLS else "menu_network"
+        await send_msg(
+            chat_id,
+            out,
+            reply_markup={"inline_keyboard": [[{"text": "⬅️ رجوع", "callback_data": back_callback}]]},
+        )
     elif text.split(" ")[0] in ("/ip", "/mac", "/domain", "/net"):
         import bot_lookups
         cmd, _, arg = text.partition(" ")
@@ -1855,7 +1925,7 @@ def render_tellwhoo_card(raw_query: str) -> tuple[str, dict]:
 def _count_unique_phones(cur) -> int:
     phones = set()
     tables = [r[0] for r in cur.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()]
-    for t in ("records", "phone_names", "accounts", "phone_lookups"):
+    for t in ("records", "phone_names", "phone_accounts", "phone_lookups"):
         if t not in tables:
             continue
         cols = [r[1] for r in cur.execute(f"PRAGMA table_info({t})").fetchall()]
@@ -1879,20 +1949,22 @@ def build_stats_report() -> str:
         cur = conn.cursor()
         phones_cnt = _count_unique_phones(cur)
         names_cnt = _safe_table_count(cur, "phone_names")
-        accs_cnt = _safe_table_count(cur, "accounts")
+        accs_cnt = _safe_table_count(cur, "phone_accounts")
         recs_cnt = _safe_table_count(cur, "records")
         lookups_cnt = _safe_table_count(cur, "phone_lookups")
+        pages_cnt = _safe_table_count(cur, "web_pages")
         conn.close()
     except Exception as e:
         return f"⚠️ تعذر قراءة إحصائيات قاعدة البيانات: <code>{html.escape(str(e))}</code>"
 
     return (
         "📊 <b>إحصائيات مخازن قاعدة البيانات</b>\n"
-        f"▫️ <b>الأرقام الفريدة:</b> <code>{phones_cnt}</code>\n"
-        f"▫️ <b>الأسماء والتسميات:</b> <code>{names_cnt}</code>\n"
-        f"▫️ <b>الحسابات المرتبطة:</b> <code>{accs_cnt}</code>\n"
-        f"▫️ <b>السجلات والملاحظات:</b> <code>{recs_cnt}</code>\n"
-        f"▫️ <b>عمليات الفحص المحفوظة:</b> <code>{lookups_cnt}</code>"
+        f"▫️ <b>الأرقام الفريدة:</b> <code>{phones_cnt}</code> — المصدر: records/phone_names/phone_accounts/phone_lookups\n"
+        f"▫️ <b>الأسماء والتسميات:</b> <code>{names_cnt}</code> — المصدر: phone_names\n"
+        f"▫️ <b>الحسابات المرتبطة:</b> <code>{accs_cnt}</code> — المصدر: phone_accounts\n"
+        f"▫️ <b>السجلات والملاحظات:</b> <code>{recs_cnt}</code> — المصدر: records\n"
+        f"▫️ <b>عمليات الفحص المحفوظة:</b> <code>{lookups_cnt}</code> — المصدر: phone_lookups\n"
+        f"▫️ <b>الصفحات المسحوبة:</b> <code>{pages_cnt}</code> — المصدر: web_pages"
     )
 
 
@@ -2080,21 +2152,780 @@ def build_chat_grab_dir(chat_id: int | str, base_dir: str = "./theagent") -> str
 
 
 def build_main_menu_keyboard() -> dict:
-    """القائمة الرئيسية."""
+    """القائمة الرئيسية مع قسم الأرقام والأسماء."""
     return {
         "inline_keyboard": [
-            [
-                {"text": "🌐 أدوات الشبكة", "callback_data": "btn_net"},
-                {"text": "🐶 ReconDog", "callback_data": "btn_dog"},
-            ],
-            [
-                {"text": "📥 سحب صفحة", "callback_data": "btn_grab"},
-                {"text": "🔄 تحديث", "callback_data": "btn_refresh"},
-            ],
-            [{"text": "🛡️ أدوات الحماية", "callback_data": "net_menu_sec"}, {"text": "📞 أدوات الأرقام", "callback_data": "net_menu_num"}],
-            [{"text": "👑 نصر الرويشان", "callback_data": "btn_nasr"}],
+            [{"text": "📞 الأرقام والأسماء", "callback_data": "menu_people"}],
+            [{"text": "🔎 البحث وسحب الصفحات", "callback_data": "menu_search"}],
+            [{"text": "🌐 تحليل الشبكة", "callback_data": "menu_network"}],
+            [{"text": "🔎 OSENT وReconDog", "callback_data": "menu_osent"}],
+            [{"text": "📊 الإحصائيات والتصدير", "callback_data": "menu_stats"}],
         ]
     }
+
+
+def _phone_region_options() -> list[tuple[str, int, str]]:
+    options = []
+    for region in sorted(phonenumbers.SUPPORTED_REGIONS):
+        country_code = phonenumbers.country_code_for_region(region)
+        if not country_code:
+            continue
+        sample = (
+            phonenumbers.example_number_for_type(region, phonenumbers.PhoneNumberType.MOBILE)
+            or phonenumbers.example_number_for_type(region, phonenumbers.PhoneNumberType.FIXED_LINE)
+        )
+        country_name = geocoder.country_name_for_number(sample, "ar") if sample else ""
+        country_name = country_name or region
+        options.append((region, country_code, country_name))
+    return options
+
+
+def _phone_regions_keyboard(page: int = 0) -> dict:
+    options = _phone_region_options()
+    page_size = 10
+    start = page * page_size
+    rows = []
+    for index in range(start, min(start + page_size, len(options)), 2):
+        row = []
+        for region, calling_code, country_name in options[index:index + 2]:
+            label = f"{country_name} (+{calling_code})"
+            row.append({
+                "text": label[:60],
+                "callback_data": f"menu_region:{region}:{page}",
+            })
+        rows.append(row)
+    navigation = []
+    if page > 0:
+        navigation.append({"text": "⬅️ السابق", "callback_data": f"menu_regions:{page - 1}"})
+    if start + page_size < len(options):
+        navigation.append({"text": "التالي ➡️", "callback_data": f"menu_regions:{page + 1}"})
+    if navigation:
+        rows.append(navigation)
+    rows.append([{"text": "⬅️ رجوع للأرقام والأسماء", "callback_data": "menu_people"}])
+    return {"inline_keyboard": rows}
+
+
+def _menu_back_keyboard(section: str = "menu_people") -> dict:
+    return {"inline_keyboard": [[{"text": "⬅️ رجوع", "callback_data": section}]]}
+
+
+def _log_source_error(source: str, exc: Exception) -> None:
+    print(f"تعذر الحصول على نتيجة من المصدر {source} ({type(exc).__name__}).")
+    traceback.print_tb(exc.__traceback__)
+
+
+def _source_matches(query: str, *values) -> bool:
+    query = (query or "").strip().casefold()
+    if not query:
+        return False
+    digits = _norm_digits(query)
+    for value in values:
+        text = str(value or "")
+        if query in text.casefold():
+            return True
+        value_digits = _norm_digits(text)
+        if len(digits) >= 5 and value_digits and digits in value_digits:
+            return True
+    return False
+
+
+def _source_phone_names(query: str) -> list[dict]:
+    try:
+        with sqlite3.connect(DB_PATH) as conn:
+            rows = conn.execute("SELECT phone, alias_name, source_label FROM phone_names").fetchall()
+        return [
+            {"phone": phone, "name": name, "label": source_label or ""}
+            for phone, name, source_label in rows
+            if _source_matches(query, phone, name, source_label)
+        ]
+    except Exception as exc:
+        _log_source_error("phone_names", exc)
+        return []
+
+
+def _source_phone_accounts(query: str) -> list[dict]:
+    try:
+        with sqlite3.connect(DB_PATH) as conn:
+            rows = conn.execute(
+                "SELECT phone, platform, account, note FROM phone_accounts"
+            ).fetchall()
+        return [
+            {"phone": phone, "platform": platform, "account": account, "note": note or ""}
+            for phone, platform, account, note in rows
+            if _source_matches(query, phone, platform, account, note)
+        ]
+    except Exception as exc:
+        _log_source_error("phone_accounts", exc)
+        return []
+
+
+def _source_records(query: str) -> list[dict]:
+    try:
+        with sqlite3.connect(DB_PATH) as conn:
+            rows = conn.execute(
+                "SELECT phone, full_name, notes, updated_at FROM records"
+            ).fetchall()
+        return [
+            {"phone": phone, "name": name, "note": note or "", "updated_at": updated_at or ""}
+            for phone, name, note, updated_at in rows
+            if _source_matches(query, phone, name, note)
+        ]
+    except Exception as exc:
+        _log_source_error("records", exc)
+        return []
+
+
+def _source_phone_lookups(query: str) -> list[dict]:
+    try:
+        with sqlite3.connect(DB_PATH) as conn:
+            rows = conn.execute(
+                "SELECT e164, raw_input, country_name, carrier_name, line_type, timezones, is_valid, created_at "
+                "FROM phone_lookups"
+            ).fetchall()
+        return [
+            {
+                "phone": e164 or raw_input,
+                "country": country,
+                "carrier": carrier,
+                "line_type": line_type,
+                "timezones": timezones,
+                "valid": valid,
+                "created_at": created_at,
+            }
+            for e164, raw_input, country, carrier, line_type, timezones, valid, created_at in rows
+            if _source_matches(query, e164, raw_input, country, carrier)
+        ]
+    except Exception as exc:
+        _log_source_error("phone_lookups", exc)
+        return []
+
+
+def _source_web_pages(query: str, chat_id: int | None = None) -> list[dict]:
+    try:
+        with sqlite3.connect(DB_PATH) as conn:
+            if chat_id is None:
+                rows = conn.execute(
+                    "SELECT id, url, title, content, created_at FROM web_pages ORDER BY id DESC"
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT id, url, title, content, created_at FROM web_pages "
+                    "WHERE chat_id = ? ORDER BY id DESC",
+                    (chat_id,),
+                ).fetchall()
+        matches = []
+        query_folded = query.casefold()
+        for page_id, url, title, content, created_at in rows:
+            if not _source_matches(query, url, title, content):
+                continue
+            content = content or ""
+            position = content.casefold().find(query_folded)
+            position = max(position, 0)
+            start = max(position - 100, 0)
+            end = min(position + max(len(query), 1) + 140, len(content))
+            snippet = ("…" if start else "") + content[start:end] + ("…" if end < len(content) else "")
+            matches.append({
+                "id": page_id,
+                "url": url,
+                "title": title or url,
+                "snippet": snippet,
+                "created_at": created_at,
+            })
+        return matches
+    except Exception as exc:
+        _log_source_error("web_pages", exc)
+        return []
+
+
+def _gather_local_sources(query: str, chat_id: int | None = None) -> dict:
+    return {
+        "names": _source_phone_names(query),
+        "accounts": _source_phone_accounts(query),
+        "records": _source_records(query),
+        "lookups": _source_phone_lookups(query),
+        "web_pages": _source_web_pages(query, chat_id),
+    }
+
+
+def _source_numverify(e164: str, region: str) -> dict:
+    access_key = os.getenv("NUMVERIFY_KEY", "").strip()
+    if not access_key:
+        return {}
+    try:
+        response = requests.get(
+            "https://apilayer.net/api/validate",
+            params={
+                "access_key": access_key,
+                "number": e164.lstrip("+"),
+                "country_code": region,
+                "format": 1,
+            },
+            timeout=8,
+        )
+        response.raise_for_status()
+        data = response.json()
+        if not data.get("success", True):
+            raise ValueError("Numverify reported an unsuccessful response.")
+        return {
+            "source": "Numverify",
+            "valid": data.get("valid"),
+            "country": data.get("country_name"),
+            "region": data.get("location"),
+            "carrier": data.get("carrier"),
+            "line_type": data.get("line_type"),
+        }
+    except Exception as exc:
+        _log_source_error("Numverify", exc)
+        return {}
+
+
+async def send_menu_phone_card(chat_id: int, raw_number: str, region: str) -> None:
+    try:
+        parsed = phonenumbers.parse(raw_number.strip(), region)
+        if not phonenumbers.is_valid_number(parsed):
+            await send_msg(
+                chat_id,
+                "الرقم غير صالح وفق بيانات phonenumbers. تحقق من الدولة ورقم الهاتف.",
+                reply_markup=_menu_back_keyboard(),
+            )
+            return
+        e164 = phonenumbers.format_number(parsed, phonenumbers.PhoneNumberFormat.E164)
+        info = analyze_phone_full(e164, save_lookup=True)
+    except Exception:
+        await send_msg(
+            chat_id,
+            "تعذر تحليل الرقم. أرسل رقمًا صالحًا يتبع الدولة التي اخترتها.",
+            reply_markup=_menu_back_keyboard(),
+        )
+        return
+
+    message = _format_menu_phone_card(e164, info, region, chat_id)
+    await send_msg(chat_id, message[:3900], reply_markup=_menu_back_keyboard())
+
+
+def _format_menu_phone_card(e164: str, info: dict, region: str, chat_id: int | None = None) -> str:
+    data = _gather_local_sources(e164, chat_id)
+    lines = [
+        f"📞 <b>بطاقة الرقم:</b> <code>{html.escape(e164)}</code>",
+        f"• الدولة: {html.escape(str(info.get('country') or 'غير محدد'))} — المصدر: phonenumbers",
+        "• المنطقة: غير متاحة من بيانات الرقم — المصدر: phonenumbers",
+        f"• المشغل: {html.escape(str(info.get('operator') or 'غير محدد'))} — المصدر: phonenumbers",
+        f"• النوع: {html.escape(str(info.get('line_type') or 'غير محدد'))} — المصدر: phonenumbers",
+        f"• الصلاحية: {'صالح' if info.get('valid') else 'غير صالح/غير مؤكد'} — المصدر: phonenumbers",
+    ]
+
+    optional = _source_numverify(e164, region)
+    for key, label in (("country", "الدولة"), ("region", "المنطقة"), ("carrier", "المشغل"), ("line_type", "نوع الخط"), ("valid", "الصلاحية")):
+        if optional.get(key) not in (None, ""):
+            value = "صالح" if key == "valid" and optional[key] else "غير صالح" if key == "valid" else str(optional[key])
+            lines.append(f"• {label}: {html.escape(value)} — المصدر: Numverify (اختياري)")
+
+    lines.append("\n<b>الأسماء:</b>")
+    if data["names"]:
+        lines.extend(
+            f"• {html.escape(item['name'] or '—')} — المصدر: phone_names"
+            + (f" ({html.escape(item['label'])})" if item.get("label") else "")
+            for item in data["names"][:15]
+        )
+    else:
+        lines.append("• لا توجد أسماء محفوظة — المصدر: phone_names")
+
+    lines.append("\n<b>الحسابات:</b>")
+    if data["accounts"]:
+        lines.extend(
+            f"• {html.escape(item['platform'])}: {html.escape(item['account'])}"
+            + (f" — {html.escape(item['note'])}" if item.get("note") else "")
+            + " — المصدر: phone_accounts"
+            for item in data["accounts"][:15]
+        )
+    else:
+        lines.append("• لا توجد حسابات محفوظة — المصدر: phone_accounts")
+
+    notes = [item["note"] for item in data["records"] if item.get("note")]
+    lines.append("\n<b>الملاحظات:</b>")
+    lines.extend(f"• {html.escape(note)} — المصدر: records.notes" for note in notes[:10])
+    if not notes:
+        lines.append("• لا توجد ملاحظات محفوظة — المصدر: records.notes")
+
+    lines.append("\n<b>بيانات الفحص السابقة:</b>")
+    if data["lookups"]:
+        lines.extend(
+            f"• {html.escape(str(item['country'] or item['carrier'] or 'بيانات أساسية محفوظة'))} "
+            f"({html.escape(item['phone'] or e164)}) — المصدر: phone_lookups"
+            for item in data["lookups"][:10]
+        )
+    else:
+        lines.append("• لا توجد فحوصات سابقة — المصدر: phone_lookups")
+
+    lines.append("\n<b>الصفحات المسحوبة التي تطابق الرقم:</b>")
+    if data["web_pages"]:
+        lines.extend(
+            f"• <a href='{html.escape(item['url'], quote=True)}'>{html.escape(item['title'])}</a>"
+            f" — المصدر: web_pages"
+            for item in data["web_pages"][:10]
+        )
+    else:
+        lines.append("• لا توجد صفحات مطابقة — المصدر: web_pages")
+    lines.append(f"\n<b>آخر تحديث:</b> {html.escape(now_utc())} — المصدر: وقت إنشاء البطاقة")
+    return "\n".join(lines)
+
+
+async def send_menu_name_matches(chat_id: int, query: str) -> None:
+    data = _gather_local_sources(query, chat_id)
+    entries = []
+    for item in data["names"]:
+        entries.append((item.get("name") or item.get("phone") or "اسم محفوظ", item, "phone_names"))
+    for item in data["accounts"]:
+        entries.append((item.get("account") or item.get("platform") or "حساب محفوظ", item, "phone_accounts"))
+    for item in data["web_pages"]:
+        entries.append((item.get("title") or item.get("url") or "صفحة محفوظة", item, "web_pages"))
+    if not entries:
+        await send_msg(chat_id, "لا توجد مطابقات محلية. البحث لا يثبت هوية شخص.", reply_markup=_menu_back_keyboard())
+        return
+
+    cards = {}
+    rows = []
+    for index, (label, item, source) in enumerate(entries[:20]):
+        phone = item.get("phone") or ""
+        if phone and not phone.startswith("NO_PHONE:"):
+            try:
+                parsed = phonenumbers.parse(phone, None)
+                info = analyze_phone_full(phone, save_lookup=False)
+                card_text = _format_menu_phone_card(
+                    phonenumbers.format_number(parsed, phonenumbers.PhoneNumberFormat.E164),
+                    info,
+                    phonenumbers.region_code_for_number(parsed),
+                    chat_id,
+                )
+                card_text += f"\n\n<b>مصدر المطابقة:</b> {source}; التطابق لا يثبت هوية الشخص."
+            except Exception:
+                card_text = (
+                    f"🔎 <b>{html.escape(label)}</b>\n"
+                    f"• القيمة: {html.escape(str(item))} — المصدر: {source}\n"
+                    "• المطابقة نصية ولا تثبت هوية شخص."
+                )
+        elif source == "web_pages":
+            card_text = (
+                f"🌐 <b>{html.escape(item.get('title') or 'صفحة محفوظة')}</b>\n"
+                f"• الرابط: <a href='{html.escape(item.get('url') or '', quote=True)}'>{html.escape(item.get('url') or '')}</a>"
+                f" — المصدر: web_pages\n"
+                f"• النص: {html.escape(item.get('snippet') or '')} — المصدر: web_pages\n"
+                "• المطابقة نصية ولا تثبت هوية شخص."
+            )
+        else:
+            card_text = (
+                f"🔎 <b>{html.escape(label)}</b>\n"
+                f"• القيمة: {html.escape(str(item))} — المصدر: {source}\n"
+                "• المطابقة نصية ولا تثبت هوية شخص."
+            )
+        cards[str(index)] = card_text[:3900]
+        rows.append([{"text": label[:55], "callback_data": f"menu_card:{index}"}])
+    MENU_CARDS[chat_id] = cards
+    MENU_CARD_BACK[chat_id] = "menu_people"
+    rows.append([{"text": "⬅️ رجوع للأرقام والأسماء", "callback_data": "menu_people"}])
+    await send_msg(
+        chat_id,
+        f"مطابقات محلية لـ <b>{html.escape(query)}</b> (لا تثبت الهوية):\n"
+        + "\n".join(f"• {html.escape(label)} — المصدر: {source}" for label, _, source in entries[:20]),
+        reply_markup={"inline_keyboard": rows},
+    )
+
+
+async def send_menu_accounts(chat_id: int, raw_number: str, region: str = "") -> None:
+    try:
+        parsed = phonenumbers.parse(raw_number.strip(), region or None)
+        if not phonenumbers.is_valid_number(parsed):
+            raise ValueError("invalid phone")
+        e164 = phonenumbers.format_number(parsed, phonenumbers.PhoneNumberFormat.E164)
+    except Exception:
+        await send_msg(chat_id, "أرسل رقمًا صالحًا للبحث عن الحسابات المحفوظة.", reply_markup=_menu_back_keyboard())
+        return
+    accounts = get_accounts_for_phone(e164)
+    lines = [f"📒 <b>الحسابات المرتبطة بـ</b> <code>{html.escape(e164)}</code>"]
+    lines.extend(
+        f"• {html.escape(item['platform'])}: {html.escape(item['account'])}"
+        + (f" — {html.escape(item['note'])}" if item.get("note") else "")
+        + " — المصدر: phone_accounts"
+        for item in accounts
+    )
+    if not accounts:
+        lines.append("• لا توجد حسابات محفوظة — المصدر: phone_accounts")
+    await send_msg(chat_id, "\n".join(lines), reply_markup=_menu_back_keyboard())
+
+
+async def _handle_people_menu_callback(cq: dict, data: str) -> bool:
+    chat_id = ((cq.get("message") or {}).get("chat") or {}).get("id")
+    if not chat_id:
+        return False
+    if data == "menu_people":
+        markup = {"inline_keyboard": [
+            [{"text": "📞 بحث بالرقم", "callback_data": "menu_number_page:0"}],
+            [{"text": "👤 بحث بالاسم", "callback_data": "menu_search_name"}],
+            [{"text": "📒 الحسابات", "callback_data": "menu_accounts"}],
+            [{"text": "⬅️ رجوع للقائمة", "callback_data": "btn_refresh"}],
+        ]}
+        await send_msg(chat_id, "📞 <b>الأرقام والأسماء</b>\nاختر نوع البحث:", reply_markup=markup)
+    elif data.startswith(("menu_number_page:", "menu_regions:")):
+        page = int(data.rsplit(":", 1)[1])
+        await send_msg(chat_id, "اختر الدولة أو المنطقة لرقم الهاتف:", reply_markup=_phone_regions_keyboard(page))
+    elif data.startswith("menu_region:"):
+        _, region, page = data.split(":", 2)
+        country_code = phonenumbers.country_code_for_region(region)
+        if not country_code:
+            await send_msg(chat_id, "تعذر تحديد مفتاح الدولة.", reply_markup=_menu_back_keyboard())
+        else:
+            PENDING_NET.pop(chat_id, None)
+            PENDING_MENU_INPUT[chat_id] = {"mode": "phone", "region": region}
+            await send_msg(
+                chat_id,
+                f"أرسل الرقم المحلي؛ سيتم استخدام مفتاح +{country_code}. "
+                "مثال: اليمن 77xxxxxxx يصبح +96777xxxxxxx. أرسل /cancel للإلغاء.",
+                reply_markup=_menu_back_keyboard(),
+            )
+    elif data == "menu_search_name":
+        PENDING_NET.pop(chat_id, None)
+        PENDING_MENU_INPUT[chat_id] = {"mode": "name"}
+        await send_msg(chat_id, "أرسل الاسم للبحث في السجلات المحلية. أرسل /cancel للإلغاء.", reply_markup=_menu_back_keyboard())
+    elif data == "menu_accounts":
+        PENDING_NET.pop(chat_id, None)
+        PENDING_MENU_INPUT[chat_id] = {"mode": "accounts"}
+        await send_msg(chat_id, "أرسل الرقم بصيغة دولية للبحث عن الحسابات المحفوظة.", reply_markup=_menu_back_keyboard())
+    elif data.startswith("menu_card:"):
+        card = MENU_CARDS.get(chat_id, {}).get(data.split(":", 1)[1])
+        if not card:
+            await send_msg(chat_id, "انتهت صلاحية هذه المطابقة. أعد البحث.", reply_markup=_menu_back_keyboard())
+        else:
+            await send_msg(chat_id, card, reply_markup=_menu_back_keyboard(MENU_CARD_BACK.get(chat_id, "menu_people")))
+    else:
+        return False
+    answer_callback(cq.get("id", ""))
+    return True
+
+
+async def send_menu_all_results(chat_id: int, query: str) -> None:
+    data = _gather_local_sources(query, chat_id)
+    entries = [
+        (source, item)
+        for source in ("names", "accounts", "records", "lookups", "web_pages")
+        for item in data[source]
+    ]
+    if not entries:
+        await send_msg(
+            chat_id,
+            f"لا توجد مطابقات محلية لـ <b>{html.escape(query)}</b>.",
+            reply_markup=_menu_back_keyboard("menu_search"),
+        )
+        return
+
+    cards = {}
+    rows = []
+    summaries = []
+    for index, (source, item) in enumerate(entries[:20]):
+        if source == "web_pages":
+            label = item.get("title") or item.get("url") or "صفحة محفوظة"
+            detail = (
+                f"🌐 <b>{html.escape(label)}</b>\n"
+                f"• الرابط: <a href='{html.escape(item.get('url') or '', quote=True)}'>{html.escape(item.get('url') or '')}</a>"
+                " — المصدر: web_pages\n"
+                f"• المقطع: {html.escape(item.get('snippet') or '')} — المصدر: web_pages\n"
+                f"• آخر تحديث: {html.escape(item.get('created_at') or 'غير متاح')} — المصدر: web_pages"
+            )
+        elif source == "names":
+            label = item.get("name") or item.get("phone") or "اسم محفوظ"
+            detail = (
+                f"👤 <b>{html.escape(label)}</b>\n"
+                f"• الاسم: {html.escape(item.get('name') or '—')} — المصدر: phone_names\n"
+                f"• الرقم: {html.escape(item.get('phone') or '—')} — المصدر: phone_names\n"
+                f"• وسم المصدر: {html.escape(item.get('label') or 'غير محدد')} — المصدر: phone_names"
+            )
+        elif source == "accounts":
+            label = item.get("account") or item.get("platform") or "حساب محفوظ"
+            detail = (
+                f"🔗 <b>{html.escape(label)}</b>\n"
+                f"• المنصة: {html.escape(item.get('platform') or '—')} — المصدر: phone_accounts\n"
+                f"• الحساب: {html.escape(item.get('account') or '—')} — المصدر: phone_accounts\n"
+                f"• الرقم: {html.escape(item.get('phone') or '—')} — المصدر: phone_accounts\n"
+                f"• الملاحظة: {html.escape(item.get('note') or '—')} — المصدر: phone_accounts"
+            )
+        elif source == "records":
+            label = item.get("name") or item.get("phone") or "سجل محلي"
+            detail = (
+                f"🗂 <b>{html.escape(label)}</b>\n"
+                f"• الاسم: {html.escape(item.get('name') or '—')} — المصدر: records.full_name\n"
+                f"• الرقم: {html.escape(item.get('phone') or '—')} — المصدر: records.phone\n"
+                f"• الملاحظة: {html.escape(item.get('note') or '—')} — المصدر: records.notes\n"
+                f"• آخر تحديث: {html.escape(item.get('updated_at') or 'غير متاح')} — المصدر: records.updated_at"
+            )
+        else:
+            label = item.get("phone") or "فحص محفوظ"
+            detail = (
+                f"📊 <b>{html.escape(label)}</b>\n"
+                f"• الدولة: {html.escape(item.get('country') or '—')} — المصدر: phone_lookups\n"
+                f"• المشغل: {html.escape(item.get('carrier') or '—')} — المصدر: phone_lookups\n"
+                f"• نوع الخط: {html.escape(item.get('line_type') or '—')} — المصدر: phone_lookups\n"
+                f"• المناطق الزمنية: {html.escape(item.get('timezones') or '—')} — المصدر: phone_lookups\n"
+                f"• الصلاحية المسجلة: {html.escape(str(item.get('valid')))} — المصدر: phone_lookups\n"
+                f"• تاريخ الفحص: {html.escape(item.get('created_at') or '—')} — المصدر: phone_lookups"
+            )
+        cards[str(index)] = detail[:3900]
+        rows.append([{"text": label[:55], "callback_data": f"menu_card:{index}"}])
+        source_name = {
+            "names": "phone_names",
+            "accounts": "phone_accounts",
+            "records": "records",
+            "lookups": "phone_lookups",
+            "web_pages": "web_pages",
+        }[source]
+        summaries.append(f"• {html.escape(label)} — المصدر: {source_name}")
+
+    MENU_CARDS[chat_id] = cards
+    MENU_CARD_BACK[chat_id] = "menu_search"
+    rows.append([{"text": "⬅️ رجوع", "callback_data": "menu_search"}])
+    await send_msg(
+        chat_id,
+        f"نتائج البحث المحلي عن <b>{html.escape(query)}</b>:\n" + "\n".join(summaries),
+        reply_markup={"inline_keyboard": rows},
+    )
+
+
+async def _handle_search_menu_callback(cq: dict, data: str) -> bool:
+    chat_id = ((cq.get("message") or {}).get("chat") or {}).get("id")
+    if not chat_id:
+        return False
+    if data == "menu_search":
+        markup = {"inline_keyboard": [
+            [{"text": "🔎 البحث الشامل (/all)", "callback_data": "menu_search_all"}],
+            [{"text": "📚 الصفحات المسحوبة", "callback_data": "menu_saved_pages"}],
+            [{"text": "📥 سحب صفحة", "callback_data": "menu_grab"}],
+            [{"text": "⬅️ رجوع للقائمة", "callback_data": "btn_refresh"}],
+        ]}
+        await send_msg(chat_id, "🔎 <b>البحث وسحب الصفحات</b>", reply_markup=markup)
+    elif data == "menu_search_all":
+        PENDING_NET.pop(chat_id, None)
+        PENDING_MENU_INPUT[chat_id] = {"mode": "search_all"}
+        await send_msg(
+            chat_id,
+            "أرسل كلمة أو رقم للبحث في قواعدك المحلية. /cancel للإلغاء.",
+            reply_markup=_menu_back_keyboard("menu_search"),
+        )
+    elif data == "menu_saved_pages":
+        try:
+            with sqlite3.connect(DB_PATH) as conn:
+                pages = conn.execute(
+                    "SELECT id, url, title, content, created_at FROM web_pages "
+                    "WHERE chat_id = ? ORDER BY id DESC LIMIT 20",
+                    (chat_id,),
+                ).fetchall()
+        except Exception as exc:
+            _log_source_error("web_pages", exc)
+            pages = []
+        if not pages:
+            await send_msg(
+                chat_id,
+                "لا توجد صفحات محفوظة لهذه المحادثة — المصدر: web_pages.",
+                reply_markup=_menu_back_keyboard("menu_search"),
+            )
+        else:
+            cards = {}
+            rows = []
+            for index, (_, url, title, content, created_at) in enumerate(pages):
+                label = title or url
+                snippet = (content or "")[:260]
+                cards[str(index)] = (
+                    f"🌐 <b>{html.escape(label)}</b>\n"
+                    f"• الرابط: <a href='{html.escape(url, quote=True)}'>{html.escape(url)}</a> — المصدر: web_pages\n"
+                    f"• المحتوى: {html.escape(snippet)} — المصدر: web_pages\n"
+                    f"• آخر تحديث: {html.escape(created_at or 'غير متاح')} — المصدر: web_pages"
+                )
+                rows.append([{"text": label[:55], "callback_data": f"menu_card:{index}"}])
+            MENU_CARDS[chat_id] = cards
+            MENU_CARD_BACK[chat_id] = "menu_search"
+            rows.append([{"text": "⬅️ رجوع", "callback_data": "menu_search"}])
+            await send_msg(
+                chat_id,
+                "📚 <b>الصفحات المسحوبة لهذه المحادثة</b> — المصدر: web_pages",
+                reply_markup={"inline_keyboard": rows},
+            )
+    elif data == "menu_grab":
+        PENDING_NET.pop(chat_id, None)
+        PENDING_MENU_INPUT[chat_id] = {"mode": "grab_url"}
+        await send_msg(
+            chat_id,
+            "أرسل رابط صفحة HTTP أو HTTPS عامة لسحبها. /cancel للإلغاء.",
+            reply_markup=_menu_back_keyboard("menu_search"),
+        )
+    else:
+        return False
+    answer_callback(cq.get("id", ""))
+    return True
+
+
+async def _handle_network_menu_callback(cq: dict, data: str) -> bool:
+    chat_id = ((cq.get("message") or {}).get("chat") or {}).get("id")
+    if not chat_id:
+        return False
+    if data == "menu_network":
+        rows = [
+            [{"text": "🛰 IP", "callback_data": "net_ip"}, {"text": "🔌 MAC", "callback_data": "net_mac"}],
+            [{"text": "🌍 النطاق", "callback_data": "net_domain"}, {"text": "🔎 بحث شامل للشبكة", "callback_data": "net_all"}],
+            [{"text": "🔎 DNS", "callback_data": "menu_dns"}, {"text": "📄 WHOIS", "callback_data": "menu_whois"}],
+        ]
+        if _is_owner_account((cq.get("from") or {}).get("id")):
+            rows.append([{"text": "🛡️ أدوات الحماية (مالك البوت)", "callback_data": "net_menu_sec"}])
+        rows.append([{"text": "⬅️ رجوع للقائمة", "callback_data": "btn_refresh"}])
+        await send_msg(
+            chat_id,
+            "🌐 <b>تحليل الشبكة</b>\nالمصادر: bot_lookups وDNS/WHOIS المتاحان في المشروع.",
+            reply_markup={"inline_keyboard": rows},
+        )
+    elif data in ("menu_dns", "menu_whois"):
+        mode = "dns" if data == "menu_dns" else "whois"
+        PENDING_NET.pop(chat_id, None)
+        PENDING_MENU_INPUT[chat_id] = {"mode": mode}
+        await send_msg(
+            chat_id,
+            "أرسل نطاقًا عامًا للاستعلام. النتائج من DNS/WHOIS؛ أرسل /cancel للإلغاء.",
+            reply_markup=_menu_back_keyboard("menu_network"),
+        )
+    else:
+        return False
+    answer_callback(cq.get("id", ""))
+    return True
+
+
+async def _handle_osent_menu_callback(cq: dict, data: str) -> bool:
+    chat_id = ((cq.get("message") or {}).get("chat") or {}).get("id")
+    if not chat_id:
+        return False
+    if data == "menu_osent":
+        rows = [
+            [{"text": "IP", "callback_data": "menu_osent_type:ip"}, {"text": "IPv6", "callback_data": "menu_osent_type:ipv6"}],
+            [{"text": "موقع", "callback_data": "menu_osent_type:website"}, {"text": "بريد إلكتروني", "callback_data": "menu_osent_type:email"}],
+            [{"text": "MAC", "callback_data": "menu_osent_type:mac"}, {"text": "هاتف", "callback_data": "menu_osent_type:phone"}],
+            [{"text": "📖 ReconDog (معلومات الأدوات)", "callback_data": "menu_dog_info"}],
+            [{"text": "⬅️ رجوع للقائمة", "callback_data": "btn_refresh"}],
+        ]
+        await send_msg(
+            chat_id,
+            "🔎 <b>OSENT وReconDog</b>\n"
+            "OSENT يستعلم من محرك المشروع المحلي. شاشة ReconDog تعرض تعريفات الخيارات فقط.",
+            reply_markup={"inline_keyboard": rows},
+        )
+    elif data.startswith("menu_osent_type:"):
+        query_type = data.split(":", 1)[1]
+        if query_type not in ("ip", "ipv6", "website", "email", "mac", "phone"):
+            await send_msg(chat_id, "نوع OSENT غير معروف.", reply_markup=_menu_back_keyboard("menu_osent"))
+        else:
+            PENDING_NET.pop(chat_id, None)
+            PENDING_MENU_INPUT[chat_id] = {"mode": "osent", "query_type": query_type}
+            await send_msg(
+                chat_id,
+                f"أرسل قيمة {html.escape(query_type)} للاستعلام عبر OSENT المحلي. /cancel للإلغاء.",
+                reply_markup=_menu_back_keyboard("menu_osent"),
+            )
+    elif data == "menu_dog_info":
+        await send_msg(
+            chat_id,
+            "🐶 <b>خيارات ReconDog — معلومات فقط</b>\n"
+            "اختر خيارًا لعرض وصفه. هذه الشاشة لا تبدأ أي فحص.",
+            reply_markup=_build_dog_info_keyboard(),
+        )
+    elif data.startswith("dog_info:"):
+        option = data.split(":", 1)[1].strip()
+        info = DOG_OPTION_DETAILS.get(option)
+        if not info:
+            await send_msg(
+                chat_id,
+                "خيار ReconDog غير معروف.",
+                reply_markup=_menu_back_keyboard("menu_osent"),
+            )
+        else:
+            name, description, when_use, output_description, _ = info
+            details = (
+                f"📌 <b>{html.escape(name)}</b>\n"
+                "━━━━━━━━━━━━━━\n"
+                f"• <b>الوظيفة:</b> {html.escape(description)}\n"
+                f"• <b>متى يُستخدم:</b> {html.escape(when_use)}\n"
+                f"• <b>ماذا يخرج:</b> {html.escape(output_description)}\n"
+                "• معلومات تعريفية فقط؛ لا يتم تشغيل فحص من هذه القائمة.\n"
+                "المصدر: وصف خيارات ReconDog في المشروع."
+            )
+            await send_msg(
+                chat_id,
+                details,
+                reply_markup=_menu_back_keyboard("menu_osent"),
+            )
+    else:
+        return False
+    answer_callback(cq.get("id", ""))
+    return True
+
+
+async def _handle_stats_menu_callback(cq: dict, data: str) -> bool:
+    chat_id = ((cq.get("message") or {}).get("chat") or {}).get("id")
+    if not chat_id:
+        return False
+    if data == "menu_stats":
+        rows = [
+            [{"text": "📊 عرض الإحصائيات", "callback_data": "menu_stats_view"}],
+        ]
+        if OWNER_CHAT_ID and OWNER_CHAT_ID.isdecimal():
+            rows.append([
+                {"text": "📤 تصدير JSON", "callback_data": "menu_export_json"},
+                {"text": "📤 تصدير CSV", "callback_data": "menu_export_csv"},
+            ])
+        rows.append([{"text": "⬅️ رجوع للقائمة", "callback_data": "btn_refresh"}])
+        await send_msg(
+            chat_id,
+            "📊 <b>الإحصائيات والتصدير</b>\n"
+            "التصدير يحتوي البيانات المحلية؛ أزراره متاحة لمالك البوت فقط عند ضبط OWNER_CHAT_ID.",
+            reply_markup={"inline_keyboard": rows},
+        )
+    elif data == "menu_stats_view":
+        await send_msg(
+            chat_id,
+            build_stats_report(),
+            reply_markup=_menu_back_keyboard("menu_stats"),
+        )
+    elif data in ("menu_export_json", "menu_export_csv"):
+        if not _is_owner_account((cq.get("from") or {}).get("id")):
+            await send_msg(chat_id, "تصدير قاعدة البيانات متاح لمالك البوت فقط.")
+            answer_callback(cq.get("id", ""))
+            return True
+        fmt = "json" if data.endswith("json") else "csv"
+        info_msg = export_database_file(fmt)
+        match = re.search(r"<code>([^<]+)</code>", info_msg)
+        out_file = match.group(1) if match else ""
+        if not out_file or not Path(out_file).is_file():
+            await send_msg(chat_id, info_msg, reply_markup=_menu_back_keyboard("menu_stats"))
+        else:
+            sent = await send_doc(
+                chat_id,
+                out_file,
+                caption=(info_msg + "\nالمصدر: export_database_file؛ أسماء الجداول والأعمدة في الملف تحدد مصدر كل سجل.")[:1024],
+            )
+            await send_msg(
+                chat_id,
+                "تم إرسال التصدير." if sent else "تعذر إرسال ملف التصدير.",
+                reply_markup=_menu_back_keyboard("menu_stats"),
+            )
+    else:
+        return False
+    answer_callback(cq.get("id", ""))
+    return True
+
+
+def _build_dog_info_keyboard() -> dict:
+    keys = sorted(DOG_OPTION_DETAILS, key=int)
+    rows = []
+    for index in range(0, len(keys), 2):
+        rows.append([
+            {"text": DOG_OPTION_DETAILS[key][0], "callback_data": f"dog_info:{key}"}
+            for key in keys[index:index + 2]
+        ])
+    rows.append([{"text": "⬅️ رجوع", "callback_data": "menu_osent"}])
+    return {"inline_keyboard": rows}
+
 
 async def direct_grab_to_bot(chat_id: int, target_url: str, out_dir: str | None = None):
     """سحب ملفات الصفحة وإرسالها مباشرة إلى محادثة البوت داخل مجلد خاص بالمحادثة."""
@@ -2145,7 +2976,7 @@ NET_TEXTS = {
     "net_all": "🔎 شامل ببصمة نصر الرويشان\n━━━━━━━━━━\nيتعرف على نوع المُدخل تلقائياً:\n• IP: معلومات العنوان\n• MAC: الشركة المصنّعة\n• نطاق: معلوماته + عناوين IP التي يشير إليها + معلومات أول عنوان\nالاستخدام:\n/net github.com",
 }
 
-for _t in ("ip", "website", "email", "mac", "ipv6"):
+for _t in ("ip", "website", "email", "mac", "ipv6", "phone"):
     NET_TEXTS["net_os_" + _t] = "🔎 OSENT - " + _t + "\n━━━━━━━━━━\nبحث عبر محرك OSENT المحلي."
 
 async def _net_callback(cq, data):
@@ -2157,6 +2988,13 @@ async def _net_callback(cq, data):
     if not chat_id:
         return
     import bot_extras
+    if data in OWNER_ONLY_NETWORK_TOOLS and not _is_owner_account((cq.get("from") or {}).get("id")):
+        await asyncio.to_thread(
+            _post,
+            "sendMessage",
+            {"chat_id": chat_id, "text": "هذه الأداة متاحة لمالك البوت فقط."},
+        )
+        return
     if data in bot_extras.MENUS:
         text, kb = bot_extras.MENUS[data]
     elif data == "btn_refresh":
@@ -2164,7 +3002,13 @@ async def _net_callback(cq, data):
         kb = build_main_menu_keyboard()
     elif data == "btn_nasr":
         text = HUB_TXT
-        kb = HUB_KB
+        rows = [
+            row for row in HUB_KB["inline_keyboard"]
+            if not any(button.get("callback_data") == "net_menu_sec" for button in row)
+        ]
+        if _is_owner_account((cq.get("from") or {}).get("id")):
+            rows.append([{"text": "🛡️ أدوات الحماية", "callback_data": "net_menu_sec"}])
+        kb = {"inline_keyboard": rows}
     elif data == "btn_net":
         text = ("🌐 أدوات الشبكة\n━━━━━━━━━━\n"
                 "🛰 فحص IP: الجهة المالكة ونطاق العناوين\n"
@@ -2183,14 +3027,30 @@ async def _net_callback(cq, data):
     else:
         text = {**NET_TEXTS, **bot_extras.EXTRA_TEXTS}.get(data, "خيار غير معروف.")
         if data in NET_TEXTS or data in bot_extras.EXTRA_TEXTS:
+            PENDING_MENU_INPUT.pop(chat_id, None)
             PENDING_NET[chat_id] = data
             text += "\n\n✍️ أرسل الآن القيمة في رسالة عادية."
-        kb = {"inline_keyboard": [[{"text": "⬅️ أدوات الشبكة", "callback_data": "btn_net"}]]}
+        back_callback = "net_menu_sec" if data in OWNER_ONLY_NETWORK_TOOLS else "menu_network"
+        kb = {"inline_keyboard": [[{"text": "⬅️ رجوع", "callback_data": back_callback}]]}
     await asyncio.to_thread(_post, "sendMessage", {"chat_id": chat_id, "text": text, "reply_markup": kb})
 
 
 async def handle_callback_query_legacy(cq: dict):
     data = cq.get("data", "") or ""
+    chat_id = ((cq.get("message") or {}).get("chat") or {}).get("id")
+    if chat_id:
+        PENDING_MENU_INPUT.pop(chat_id, None)
+        PENDING_NET.pop(chat_id, None)
+    if await _handle_people_menu_callback(cq, data):
+        return
+    if await _handle_search_menu_callback(cq, data):
+        return
+    if await _handle_network_menu_callback(cq, data):
+        return
+    if await _handle_osent_menu_callback(cq, data):
+        return
+    if await _handle_stats_menu_callback(cq, data):
+        return
     if data in ("btn_net", "btn_nasr", "btn_refresh") or data.startswith("net_"):
         await _net_callback(cq, data)
         return
@@ -2220,9 +3080,12 @@ async def _legacy_orig(cq: dict):
     if data in responses:
         await send_msg(chat_id, responses[data], reply_markup=build_main_menu_keyboard())
     elif data == "btn_dog":
-        await send_msg(chat_id, "⏳ جارٍ تشغيل <b>ReconDog</b>...")
-        out = await asyncio.to_thread(run_security_tool, "recondog", [], 60, "0\n")
-        await send_msg(chat_id, f"<pre>{html.escape(out)}</pre>", reply_markup=build_main_menu_keyboard())
+        await send_msg(
+            chat_id,
+            "🐶 <b>خيارات ReconDog — معلومات فقط</b>\n"
+            "اختر خيارًا لعرض وصفه. هذه الشاشة لا تبدأ أي فحص.",
+            reply_markup=_build_dog_info_keyboard(),
+        )
 
     if cq_id:
         try:
@@ -2253,10 +3116,7 @@ async def bot_loop():
                         try:
                             if "callback_query" in item:
                                 cq = item["callback_query"]
-                                if (cq.get("data") or "").startswith("dog_info:"):
-                                    await asyncio.to_thread(handle_callback_query, cq)
-                                else:
-                                    await handle_callback_query_legacy(cq)
+                                await handle_callback_query_legacy(cq)
                             if "message" in item:
                                 await handle_message(item["message"])
                         except Exception as exc:
@@ -2290,15 +3150,15 @@ def _format_dns_whois_for_telegram(raw_domain: str, mode: str = "both") -> str:
         for rtype in ("A", "AAAA", "NS", "MX", "TXT"):
             vals = dns_data.get(rtype) or []
             joined = ", ".join(str(x) for x in vals) if vals else "لا توجد سجلات"
-            lines.append(f"• {rtype}: {joined}")
+            lines.append(f"• {rtype}: {joined} — المصدر: DNS")
         if dns_data.get("error"):
-            lines.append(f"• ملاحظة DNS: {dns_data['error']}")
+            lines.append(f"• ملاحظة DNS: {dns_data['error']} — المصدر: DNS")
     if mode in ("both", "whois"):
         w_text = (res.get("whois") or "").strip()
         if len(w_text) > 2500:
             w_text = w_text[:2500] + "\n... (تم اختصار المخرجات الطويلة)"
         lines.append("\n📄 بيانات WHOIS:")
-        lines.append(w_text or "لا توجد بيانات متاحة")
+        lines.append((w_text or "لا توجد بيانات متاحة") + " — المصدر: WHOIS")
     return "\n".join(lines)
 
 def _tg_send_text(token: str, chat_id, text: str) -> None:
