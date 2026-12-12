@@ -1084,18 +1084,25 @@ async def handle_message(msg: dict):
         return
     chat_id = msg["chat"]["id"]
     text = msg["text"].strip()
-    if text.lower().startswith(("/dns", "/whois", "/lookup")):
-        _tok = TELEGRAM_API.rsplit("/bot", 1)[-1]
-        if await asyncio.to_thread(handle_dns_whois_tg_command, text, msg["chat"]["id"], _tok):
-            return
     if text in ("/start", "/menu"):
+        PENDING_MENU_INPUT.pop(chat_id, None)
+        PENDING_NET.pop(chat_id, None)
         await send_msg(chat_id, WELCOME_TXT, reply_markup=build_main_menu_keyboard())
         return
-    if text == "/cancel" and chat_id in PENDING_MENU_INPUT:
+    if text == "/cancel" and (chat_id in PENDING_MENU_INPUT or chat_id in PENDING_NET):
         PENDING_MENU_INPUT.pop(chat_id, None)
         PENDING_NET.pop(chat_id, None)
         await send_msg(chat_id, "تم إلغاء الإدخال.", reply_markup=build_main_menu_keyboard())
         return
+
+    if text.startswith("/") and (chat_id in PENDING_MENU_INPUT or chat_id in PENDING_NET):
+        PENDING_MENU_INPUT.pop(chat_id, None)
+        PENDING_NET.pop(chat_id, None)
+
+    if text.lower().startswith(("/dns", "/whois", "/lookup")):
+        _tok = TELEGRAM_API.rsplit("/bot", 1)[-1]
+        if await asyncio.to_thread(handle_dns_whois_tg_command, text, msg["chat"]["id"], _tok):
+            return
 
     pending_menu = PENDING_MENU_INPUT.get(chat_id)
     if pending_menu and not text.startswith("/"):
@@ -2558,7 +2565,7 @@ async def _handle_people_menu_callback(cq: dict, data: str) -> bool:
             [{"text": "⬅️ رجوع للقائمة", "callback_data": "btn_refresh"}],
         ]}
         await send_msg(chat_id, "📞 <b>الأرقام والأسماء</b>\nاختر نوع البحث:", reply_markup=markup)
-    elif data.startswith("menu_number_page:"):
+    elif data.startswith(("menu_number_page:", "menu_regions:")):
         page = int(data.rsplit(":", 1)[1])
         await send_msg(chat_id, "اختر الدولة أو المنطقة لرقم الهاتف:", reply_markup=_phone_regions_keyboard(page))
     elif data.startswith("menu_region:"):
@@ -2823,6 +2830,31 @@ async def _handle_osent_menu_callback(cq: dict, data: str) -> bool:
             "اختر خيارًا لعرض وصفه. هذه الشاشة لا تبدأ أي فحص.",
             reply_markup=_build_dog_info_keyboard(),
         )
+    elif data.startswith("dog_info:"):
+        option = data.split(":", 1)[1].strip()
+        info = DOG_OPTION_DETAILS.get(option)
+        if not info:
+            await send_msg(
+                chat_id,
+                "خيار ReconDog غير معروف.",
+                reply_markup=_menu_back_keyboard("menu_osent"),
+            )
+        else:
+            name, description, when_use, output_description, _ = info
+            details = (
+                f"📌 <b>{html.escape(name)}</b>\n"
+                "━━━━━━━━━━━━━━\n"
+                f"• <b>الوظيفة:</b> {html.escape(description)}\n"
+                f"• <b>متى يُستخدم:</b> {html.escape(when_use)}\n"
+                f"• <b>ماذا يخرج:</b> {html.escape(output_description)}\n"
+                "• معلومات تعريفية فقط؛ لا يتم تشغيل فحص من هذه القائمة.\n"
+                "المصدر: وصف خيارات ReconDog في المشروع."
+            )
+            await send_msg(
+                chat_id,
+                details,
+                reply_markup=_menu_back_keyboard("menu_osent"),
+            )
     else:
         return False
     answer_callback(cq.get("id", ""))
@@ -3005,6 +3037,10 @@ async def _net_callback(cq, data):
 
 async def handle_callback_query_legacy(cq: dict):
     data = cq.get("data", "") or ""
+    chat_id = ((cq.get("message") or {}).get("chat") or {}).get("id")
+    if chat_id:
+        PENDING_MENU_INPUT.pop(chat_id, None)
+        PENDING_NET.pop(chat_id, None)
     if await _handle_people_menu_callback(cq, data):
         return
     if await _handle_search_menu_callback(cq, data):
@@ -3080,10 +3116,7 @@ async def bot_loop():
                         try:
                             if "callback_query" in item:
                                 cq = item["callback_query"]
-                                if (cq.get("data") or "").startswith("dog_info:"):
-                                    await asyncio.to_thread(handle_callback_query, cq)
-                                else:
-                                    await handle_callback_query_legacy(cq)
+                                await handle_callback_query_legacy(cq)
                             if "message" in item:
                                 await handle_message(item["message"])
                         except Exception as exc:
